@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getPaneContext } from "./PaneProvider.svelte";
   import type { FederatedComposer } from "../hosts/FederatedWorkspaces.svelte";
   import { resolveSessionCwd } from "../../hostAdapter";
   import { toolActivityFrom } from "../SessionEventsState.svelte";
@@ -38,6 +39,7 @@
   import { getKeybindingService } from "../../../keybindings";
   import AcpAuthRequiredPanel from "../AuthRequiredPanel.svelte";
   import { getACPAgentRegistryRepo } from "../../features/AgentRegistryRepository.svelte";
+  import { getWorkspaceActions } from "../hosts/workspaceActions.svelte";
   import type { WorkspaceCreation } from "../hosts/WorkspaceCreation.svelte";
   import WorkspaceTransferStatus from "../hosts/WorkspaceTransferStatus.svelte";
   import CheckoutDestination from "../hosts/CheckoutDestination.svelte";
@@ -66,8 +68,21 @@
   import { isToolCall, type ToolCall } from "../../types";
   import StreamingIndicator from "../ui/StreamingIndicator.svelte";
   import AssistantLiveRegion from "../ui/AssistantLiveRegion.svelte";
-  import { agentBrandTint, agentIconUrl, agentPickerIconProps } from "./menus/config/agentConfig";
+  import {
+    agentBrand,
+    agentBrandTint,
+    agentIconUrl,
+    agentPickerIconProps,
+  } from "./menus/config/agentConfig";
   import ElicitationPrompt from "./elicitation/ElicitationPrompt.svelte";
+  import { SvelteSet } from "svelte/reactivity";
+  import { isCodexServer } from "../../codexNotice";
+  import {
+    codexQuestionDraft,
+    codexQuestionReply,
+    displayUserContent,
+    pendingCodexQuestions,
+  } from "../../codexQuestions";
   import { getElicitationContext } from "../../../elicitation";
   import AssistantTerminalPanel from "../AssistantTerminalPanel.svelte";
   import {
@@ -76,6 +91,7 @@
     acpWorkspaceFolders,
   } from "../../workspaceScope";
   import { resolveAgentServers } from "../../agentServers";
+  import { agentConfigKey } from "../../nativeProviders";
   import Icon from "@camber/components/icon";
   import { InfoMessageType } from "@camber/rpc";
   import type { ACPAuthMethodTerminal } from "../../authMethods";
@@ -124,15 +140,13 @@
     promptFooterLeading?: Snippet;
     activeConversationId?: string | null;
     onActiveConversationIdChange?: (key: string | null) => void;
-    markReadWhenVisible?: boolean;
-    shortcutsActive?: boolean;
-    promptTarget?: boolean;
     /** Focus the composer when the pane opens (mobile new-conversation flow). */
     autofocusPrompt?: boolean;
     /** Transcript-only presentation for modal inspection of archived conversations. */
     readOnlyPreview?: boolean;
   }
 
+  const pane = getPaneContext();
   let {
     chrome,
     onNewConversation,
@@ -148,9 +162,6 @@
     promptFooterLeading,
     activeConversationId = null,
     onActiveConversationIdChange,
-    markReadWhenVisible = true,
-    shortcutsActive = true,
-    promptTarget = shortcutsActive,
     autofocusPrompt = false,
     readOnlyPreview = false,
   }: Props = $props();
@@ -196,6 +207,49 @@
   let hasPendingElicitation = $derived(
     elicitation.hasPendingForChat(chatSession.sessionId, chatSession.sessionAgentServer),
   );
+  const dismissedQuestions = new SvelteSet<string>();
+  const questions = $derived.by(() => {
+    const sessionId = chatSession.sessionId;
+    if (
+      !sessionId ||
+      !openingSession ||
+      !isCodexServer(chatSession.sessionAgentServer ?? undefined) ||
+      readOnlyPreview ||
+      chatSession.isReadOnly ||
+      hasPendingElicitation ||
+      hasPendingPermissionRequests ||
+      isSessionSetupPending ||
+      noAuthenticatedAgentAvailable ||
+      remoteDisconnected ||
+      (isTurnActive && !chatSession.canEnqueuePrompt)
+    )
+      return;
+    const request = pendingCodexQuestions(
+      chatSession.timelineEvents,
+      sessionId,
+      chatSession.queuedPrompts,
+      dismissedQuestions,
+    );
+    if (!request) return;
+    return {
+      ...request,
+      draft: codexQuestionDraft(openingSession, request.id),
+      dismiss: () => {
+        dismissedQuestions.add(request.id);
+      },
+      submit: async (values: Record<string, unknown>) => {
+        if (questions?.id !== request.id) return;
+        const { text, content } = codexQuestionReply(request, values);
+        onSubmit();
+        if (chatSession.canSteerPrompt) await chatSession.steerPrompt(text, content);
+        else if (isTurnActive)
+          chatSession.enqueuePrompt({ text, content, cwd: currentConversationCwd });
+        else await chatSession.send(text, undefined, undefined, currentConversationCwd, content);
+      },
+    };
+  });
+
+  const showingForm = $derived(hasPendingElicitation || !!questions);
 
   // Event-driven git working-tree tracking for the desktop/VS Code conversation
   // footer. The footer is purely git-based — no task/version system: the branch,
@@ -213,13 +267,22 @@
       ? conversations.sessions.find((row) => row.id === activeConversationId)
       : undefined,
   );
+  // An open failure may be the only row in a conversation. Keep it in
+  // the transcript, without treating an unrelated agent exit as a failed draft.
+  const hasTranscriptError = $derived.by(
+    () =>
+      !readOnlyPreview &&
+      (!!chatSession.promptError || chatSession.sessionLoadState.status === "failure"),
+  );
   // A bound sidebar entry can be selected before its first slice arrives.
   // Paint its worktree footer during that interval as well as during replay.
   const hasReviewTranscript = $derived.by(
     () =>
       chatSession.events.length > 0 ||
       !!preview ||
-      (!!selectedSummary?.sessionId && !openingSession?.initialWindowPublished),
+      (!hasTranscriptError &&
+        !!selectedSummary?.sessionId &&
+        !openingSession?.initialWindowPublished),
   );
   let showGitChangesSummary = $derived.by(
     () => supportsReviewBar && hasReviewTranscript && gitChanges.isRepo,
@@ -243,7 +306,7 @@
     showConversationOverlayStack
       ? Math.max(
           desktopConversationOverlaysHeight,
-          reserveReviewRow && !hasPendingPermissionRequests && !hasPendingElicitation ? 32 : 0,
+          reserveReviewRow && !hasPendingPermissionRequests && !showingForm ? 32 : 0,
         )
       : 0,
   );
@@ -526,7 +589,9 @@
     ]),
   );
   const draftPush = $derived(draftId ? federation?.workspacePushes.get(draftId) : undefined);
-  const creationStatus = $derived(workspaceCreation ?? draftPush);
+  const workspaceActions = getWorkspaceActions();
+  const draftCreation = $derived(draftId ? workspaceActions?.creations.get(draftId) : undefined);
+  const creationStatus = $derived(workspaceCreation ?? draftCreation ?? draftPush);
   const transferProgress = $derived(
     creationStatus?.progress ??
       projects.workspaceCreations?.get(currentConversationCwd)?.progress ??
@@ -703,7 +768,7 @@
   // ends (historyReloadPending): it simply shows its live updates.
   let isNewConversation = $derived(
     !isBlockingSessionLoading &&
-      !sessionLoadFailed &&
+      !hasTranscriptError &&
       !pendingRemotePrompt &&
       chatSession.events.length === 0 &&
       chatSession.pendingPermissionRequests.length === 0 &&
@@ -842,14 +907,14 @@
     const sessionId = chatSession.sessionId;
     const agentServer = chatSession.sessionAgentServer;
     if (!sessionId || !agentServer) return;
-    if (!markReadWhenVisible) return;
+    if (!pane.markReadWhenVisible) return;
     if (!$appState.isEditorFocused) return;
     if (acp.getConversationStatus(sessionId, agentServer).unread) {
       acp.clearUnread(sessionId, agentServer);
     }
   });
 
-  // While this pane is the visible chat surface (markReadWhenVisible mirrors
+  // While this pane is the visible chat surface (pane.markReadWhenVisible mirrors
   // the desktop chat tab's selection), keep the active conversation's session
   // on the responsive visible transcript flush cadence. Sessions no pane displays —
   // background conversations streaming from other surfaces, or everything
@@ -857,7 +922,7 @@
   // once on their way back on screen.
   $effect(() => {
     const conversationId = activeConversationId;
-    if (!conversationId || !markReadWhenVisible) return;
+    if (!conversationId || !pane.markReadWhenVisible) return;
     // untrack: claiming can synchronously flush a pending hidden-cadence
     // publish, whose deep reads of session.events/metadata would otherwise
     // become dependencies of this effect and re-run it on every later flush.
@@ -919,7 +984,17 @@
             },
           ]
         : chatSession.timelineEvents,
-      items: pendingRemotePrompt ? undefined : chatSession.timelineItems,
+      // While the composer shows the question, don't repeat its fallback prose.
+      items: pendingRemotePrompt
+        ? undefined
+        : questions
+          ? chatSession.timelineItems.filter(
+              (item) =>
+                item.kind !== "event" ||
+                item.event.eventKind !== "agent_message" ||
+                item.event.messageId !== questions?.messageId,
+            )
+          : chatSession.timelineItems,
       expansion: chatSession.timelineExpansion,
       turns: chatSession.timelineTurns,
       isPrompting: !!pendingRemotePrompt || isTurnActive,
@@ -946,14 +1021,14 @@
   $effect.pre(() => {
     const id = activeConversationId;
     hiddenTranscript =
-      !markReadWhenVisible && untrack(() => hasLiveDesktopTranscript(id))
+      !pane.markReadWhenVisible && untrack(() => hasLiveDesktopTranscript(id))
         ? untrack(readTranscript)
         : undefined;
   });
 
   $effect.pre(() => {
     const id = activeConversationId;
-    const visible = markReadWhenVisible;
+    const visible = pane.markReadWhenVisible;
     if (untrack(() => hasLiveDesktopTranscript(id))) return;
     const identity = isDesktop && visible && id && untrack(() => acp.previewIdentity?.(id));
     const host = scrollEl;
@@ -963,6 +1038,12 @@
     if (!host || !identity || !id) return;
     let active = true;
     let frame = 0;
+    let fallback: ReturnType<typeof setTimeout> | undefined;
+    const mountLiveRows = () => {
+      clearTimeout(fallback);
+      cancelAnimationFrame(frame);
+      if (active) buildLive = true;
+    };
     const show = (view?: ViewportPreview) => {
       const current = acp.previewIdentity?.(id);
       if (
@@ -976,12 +1057,13 @@
       if (view.anchorOnly) return;
       preview = view;
       buildLive = false;
+      // WebKit can suspend animation frames in an occluded window. The
+      // retained transcript is inert, so never gate live links on paint alone.
+      fallback = setTimeout(mountLiveRows, 250);
       frame = requestAnimationFrame(() => {
         frame = requestAnimationFrame(() => {
           // Let WebKit present this frame before mounting the live row tree.
-          setTimeout(() => {
-            if (active) buildLive = true;
-          }, 0);
+          setTimeout(mountLiveRows, 0);
         });
       });
     };
@@ -994,6 +1076,7 @@
     else untrack(() => show(result));
     return () => {
       active = false;
+      clearTimeout(fallback);
       cancelAnimationFrame(frame);
     };
   });
@@ -1003,7 +1086,7 @@
   $effect.pre(() => {
     const id = activeConversationId;
     const host = scrollEl;
-    if (!isDesktop || !markReadWhenVisible || !id || !host) return;
+    if (!isDesktop || !pane.markReadWhenVisible || !id || !host) return;
     const session = acp.getSessionByConversationId(id);
     const seq = session?.appliedSeq;
     if (!session || !seq) return;
@@ -1128,7 +1211,7 @@
   );
   $effect(() => {
     const host = scrollEl;
-    if (!preparingTranscript || !host || !buildLive || !markReadWhenVisible) return;
+    if (!preparingTranscript || !host || !buildLive || !pane.markReadWhenVisible) return;
     const id = activeConversationId;
     const filling = openingSession?.fillingInitialWindow;
     const manager = scrollManager;
@@ -1256,7 +1339,7 @@
   // ResizeObserver fires after layout. Reconcile the pinned edge in the
   // prepend flush so even the first frame with older rows keeps its place.
   $effect(() => {
-    if (!chatSession.timelinePrependCount || !markReadWhenVisible) return;
+    if (!chatSession.timelinePrependCount || !pane.markReadWhenVisible) return;
     const manager = scrollManager;
     const id = activeConversationId;
     void tick().then(() => {
@@ -1272,7 +1355,7 @@
   };
   let hiddenScroll: HiddenScroll | null = null;
   $effect.pre(() => {
-    if (markReadWhenVisible) return;
+    if (pane.markReadWhenVisible) return;
     if (untrack(() => hasLiveDesktopTranscript(activeConversationId))) return;
     const el = scrollEl;
     if (!el) return;
@@ -1284,7 +1367,7 @@
     };
   });
   $effect(() => {
-    if (!markReadWhenVisible) return;
+    if (!pane.markReadWhenVisible) return;
     const saved = hiddenScroll;
     if (!saved) return;
     hiddenScroll = null;
@@ -1945,8 +2028,10 @@
     method: ACPAuthMethodTerminal,
     agentServer: string,
   ): { command: string; env?: Record<string, string> } | null {
-    const configured = resolveAgentServers($appState.userSettings.acpAgentServers)[agentServer];
-    const command = configured?.command || method.command;
+    const servers = resolveAgentServers($appState.userSettings.acpAgentServers);
+    const configured = servers[agentConfigKey(agentServer, servers)];
+    const command =
+      configured?.type === "native" ? method.command : configured?.command || method.command;
     if (!command) return null;
 
     const args = configured?.command
@@ -2093,7 +2178,7 @@
                 <span>Loading conversation…</span>
               {/if}
             </div>
-          {:else if pendingRemotePrompt || chatSession.events.length > 0 || (!readOnlyPreview && (sessionLoadFailed || chatSession.compacting || chatSession.pendingPermissionRequests.length > 0))}
+          {:else if pendingRemotePrompt || chatSession.events.length > 0 || hasTranscriptError || (!readOnlyPreview && (chatSession.compacting || chatSession.pendingPermissionRequests.length > 0))}
             <div
               data-chat-transcript-content
               bind:this={transcriptContent}
@@ -2105,6 +2190,7 @@
               data-view-id={chatSession.conversationId}
               class={[
                 "relative mx-auto flex w-full flex-col gap-2.5",
+                hasTranscriptError && !chatSession.events.length && "min-h-full justify-end",
                 !promptKey &&
                   !scrollDetached &&
                   acp.getSessionByConversationId(activeConversationId)?.fillingInitialWindow &&
@@ -2143,7 +2229,7 @@
                          conversation switches, so this only defers the very first
                          mount by a frame. A hidden mobile transcript can still
                          unmount and restore its scroll position when shown. -->
-                  {#if scrollEl && (markReadWhenVisible || hiddenTranscript) && buildLive}
+                  {#if scrollEl && (pane.markReadWhenVisible || hiddenTranscript) && buildLive}
                     <SessionEventsRenderer
                       bind:this={renderer}
                       {...transcript}
@@ -2209,7 +2295,7 @@
                     <PermissionRequest
                       {request}
                       {toolCallContext}
-                      shortcutsActive={shortcutsActive && index === 0}
+                      shortcutsActive={pane.shortcutsActive && index === 0}
                     />
                   </Boundary>
                 {/each}
@@ -2314,11 +2400,13 @@
                       <FederatedConversationPickers
                         {federation}
                         draftId={id}
-                        disabledReason={draftPush && !draftPush.error
-                          ? "Cancel the push to change the host or project."
-                          : submittingDraft
-                            ? "Sending your prompt…"
-                            : undefined}
+                        disabledReason={draftCreation
+                          ? "Creating workspace…"
+                          : draftPush && !draftPush.error
+                            ? "Cancel the push to change the host or project."
+                            : submittingDraft
+                              ? "Sending your prompt…"
+                              : undefined}
                         cwd={chatSession.pendingSessionCwd ?? currentConversationCwd}
                         isChat={chatSession.isChat || (!!unboundDraftId && showLaunchChatActions)}
                         initialTarget={federation.draftTargets.get(id)}
@@ -2337,6 +2425,7 @@
                   {:else if showHeaderProjectSelector}
                     <div class="flex min-w-0">
                       <AcpEmptyStateProjectSelector
+                        disabled={!!draftCreation}
                         emptyStateDesktop
                         onAddProject={() => onAddProject()}
                       />
@@ -2367,7 +2456,7 @@
                     {/if}
                   {/if}
                 </div>
-                {#if showWorkspacePickers && workspaceTarget?.workspace && federation && draftId && !submittingDraft && (pushProgress || workspaceTarget.hostId !== workspaceTarget.workspace.host.id)}
+                {#if showWorkspacePickers && workspaceTarget?.workspace && federation && draftId && !submittingDraft && !draftCreation && (pushProgress || workspaceTarget.hostId !== workspaceTarget.workspace.host.id)}
                   {@const id = draftId}
                   {#key JSON.stringify([id, workspaceTarget.hostId])}
                     <CheckoutDestination
@@ -2507,7 +2596,7 @@
               {#if acp.agents.authRequiredForAgent(chatSession.activeAgentServer)}
                 <AcpAuthRequiredPanel
                   agentServer={chatSession.activeAgentServer}
-                  agent={registry.getAgent(chatSession.activeAgentServer) ?? null}
+                  agent={agentBrand(registry, chatSession.activeAgentServer) ?? null}
                   methods={acp.agents.authMethodsForAgent(chatSession.activeAgentServer)}
                   inProgress={acp.agents.authInProgressForAgent(chatSession.activeAgentServer)}
                   pendingTerminalAuthMethodId={pendingTerminalAuthMethodByAgent[
@@ -2541,6 +2630,7 @@
                           <div transition:slide={{ duration: 180, easing: cubicInOut }}>
                             <DesktopGitChangesSummary
                               files={gitChanges.changedFileCount}
+                              lineStatsOmitted={gitChanges.status?.lineStatsOmitted}
                               additions={gitChanges.additions}
                               deletions={gitChanges.deletions}
                               branch={gitChanges.branchLabel}
@@ -2575,7 +2665,10 @@
                     >
                       {#each chatSession.queuedPrompts as queuedPrompt, index}
                         <AcpEnqueuedInput
-                          content={queuedPrompt.content}
+                          content={displayUserContent(
+                            queuedPrompt.content,
+                            chatSession.sessionAgentServer,
+                          )}
                           position={index + 1}
                           total={chatSession.queuedPrompts.length}
                           turnActive={isTurnActive}
@@ -2604,7 +2697,7 @@
                     </Boundary>
                   {/if}
 
-                  {#if !hasPendingElicitation}
+                  {#if !showingForm}
                     {@render reviewRow()}
                   {/if}
                 </div>
@@ -2612,10 +2705,11 @@
               <ElicitationPrompt
                 sessionId={chatSession.sessionId}
                 agentServer={chatSession.sessionAgentServer}
+                {questions}
               />
               <!-- Keep the form and git bar in the height-limited composer while
                    answering. The queue and plan can still float above both. -->
-              {#if hasPendingElicitation && showConversationOverlayStack}
+              {#if showingForm && showConversationOverlayStack}
                 {@render reviewRow()}
               {/if}
             {/if}
@@ -2715,9 +2809,8 @@
                     {promptCommandItems}
                     {promptMenus}
                     footerLeading={promptFooterLeading}
-                    {shortcutsActive}
-                    desktopFilePromptChipTarget={markReadWhenVisible &&
-                      promptTarget &&
+                    desktopFilePromptChipTarget={pane.markReadWhenVisible &&
+                      pane.promptTarget &&
                       !workspaceSetupPending}
                     autofocus={autofocusPrompt &&
                       !workspaceSetupPending &&

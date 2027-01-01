@@ -10,7 +10,6 @@ vi.stubGlobal(
 );
 
 const sidebar = vi.hoisted(() => ({
-  branchChange: () => undefined,
   isLoading: false,
   isRenamingProject: vi.fn(() => false),
   isRenamingConversation: vi.fn(() => false),
@@ -152,9 +151,13 @@ describe("DesktopProjectSection", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Expand team/feature" }));
     expect(screen.getByRole("listitem")).toHaveTextContent("Active conversation");
 
+    const newConversationButton = screen.getByRole("button", {
+      name: "New conversation in team/feature",
+    });
     const deleteButton = screen.getByRole("button", {
       name: "Delete workspace team/feature",
     });
+    expect(newConversationButton).toAppearBefore(deleteButton);
 
     await fireEvent.click(deleteButton);
 

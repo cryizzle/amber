@@ -36,6 +36,7 @@
     type RemoteHostsApi,
     type RemoteWorkspaceTarget,
     setHostView,
+    setWorkspaceActions,
     extractErrorMessage,
   } from "@camber/features/acp";
   import { onDestroy, onMount, tick, untrack, type Component } from "svelte";
@@ -177,8 +178,13 @@
         )
       : undefined,
   );
+  setWorkspaceActions(() => federation, {
+    refreshProjects: () => core.acpProjectRepo.refresh({ showLoading: false }),
+    createWorktree: createProjectWorktree,
+  });
   $effect(() => federation?.start());
 
+  let workspacePane = $state<ReturnType<typeof AcpDesktopSplitsPane>>();
   let hostsView = $state<ReturnType<typeof AcpHostsView>>();
 
   async function openAddHost() {
@@ -303,6 +309,27 @@
     }
   }
 
+  function closeConversationForRemoval(hostId: string, id: string) {
+    const view = desktop.visibleWorkspace;
+    const replacement = workspacePane?.closeConversationForRemoval(hostId, id);
+    if (!replacement) return;
+    // A file or terminal can take focus without changing the active conversation.
+    return replacement.then(async (conversationId) => {
+      await tick();
+      const tabId = activeSplitNavigation?.tabId;
+      return () => {
+        if (
+          desktop.view === "chat" &&
+          desktop.visibleWorkspace === view &&
+          view.activeConversationId === conversationId &&
+          activeSplitNavigation?.tabId === tabId
+        ) {
+          view.openConversation(id);
+        }
+      };
+    });
+  }
+
   function newWorkspaceConversation(cwd?: string) {
     if (workspaceCreation) workspaceCreation.dismissed = true;
     const current = remoteSelection;
@@ -335,7 +362,7 @@
 
   async function selectWorkspace(hostId: string, path: string, ids: string[]) {
     if (workspaceCreation) workspaceCreation.dismissed = true;
-    const key = desktopWorkspaceLayoutKey(hostId, path);
+    const key = desktopWorkspaceLayoutKey(hostId, path, ids[0] ?? null);
     const local = hostId === "local";
     const view = local ? desktop : views.get(hostId);
     if (
@@ -391,12 +418,18 @@
     if (hostId === "local") return desktop.handleNewChat();
     if (onlineHosts.includes(hostId)) return chooseTarget({ hostId, chat: true });
   }
-  async function createWorktree(hostId: string, path: string, creation: WorkspaceCreation) {
-    const view = views.get(hostId);
-    if (!view || !federation) throw new Error("The host is still connecting.");
+  async function createProjectWorktree(hostId: string, path: string, creation: WorkspaceCreation) {
+    const view = hostId === "local" ? desktop : views.get(hostId);
+    if (!view) throw new Error("The host is still connecting.");
     const created = await view.createProjectWorktree(path, creation);
     if (!created) throw new Error("Could not create the workspace.");
-    await federation.refreshCatalog(hostId, { force: true });
+    if (hostId !== "local") await federation?.refreshCatalog(hostId, { force: true });
+    return created;
+  }
+
+  async function createWorktree(hostId: string, path: string, creation: WorkspaceCreation) {
+    if (!federation) throw new Error("The host is still connecting.");
+    const created = await createProjectWorktree(hostId, path, creation);
     const workspace = federation.projects
       .flatMap((p) => p.workspaces)
       .find((w) => w.host.id === hostId && w.project.path === created);
@@ -617,7 +650,11 @@
       desktop.view === "chat" &&
       activeSplitNavigation?.layoutKey ===
         (remoteSelection
-          ? desktopWorkspaceLayoutKey(remoteSelection.hostId, remoteSelection.workspacePath)
+          ? desktopWorkspaceLayoutKey(
+              remoteSelection.hostId,
+              remoteSelection.workspacePath,
+              remoteSelection.conversationId,
+            )
           : desktop.visibleWorkspace.workspaceLayoutKey)
         ? activeSplitNavigation
         : undefined;
@@ -1018,6 +1055,7 @@
           onNewChat={newChat}
           onWorkspaceCreation={beginWorkspaceCreation}
           onSelectWorkspace={selectWorkspace}
+          onCloseConversationForRemoval={closeConversationForRemoval}
           federation={federation && {
             projects: federation.projects,
             model: federation,
@@ -1099,6 +1137,7 @@
       {/snippet}
       {#snippet workspace(view: DesktopRuntime, cache: DesktopSplitsCache)}
         <AcpDesktopSplitsPane
+          bind:this={workspacePane}
           layoutKey={view.workspaceLayoutKey}
           splitsCache={cache}
           terminalWorktreePath={view.terminalWorktreePath}

@@ -1,4 +1,4 @@
-import type { DesktopFileViewerPanelProps } from "@camber/features/acp";
+import type { DesktopEditorLineWrap, DesktopFileViewerPanelProps } from "@camber/features/acp";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { writable } from "svelte/store";
 import { afterEach, expect, it, vi } from "vitest";
@@ -8,6 +8,10 @@ const mocks = vi.hoisted(() => ({
   getHostScope: vi.fn(),
   getDesktopSettings: vi.fn(),
   readTextFile: vi.fn(),
+  readFilePreview: vi.fn(),
+  readPdfPage: vi.fn(),
+  revealPathInFinder: vi.fn(),
+  openPathWithOpener: vi.fn(),
   readVideoFile: vi.fn().mockResolvedValue(new ArrayBuffer(4)),
   writeTextFile: vi.fn(),
   getImageFileData: vi.fn(),
@@ -20,6 +24,7 @@ const mocks = vi.hoisted(() => ({
     (
       _anchor: Node,
       _props: {
+        wrap: boolean;
         onContentChange?: (content: string) => void;
         externalEditor?: { onPaste(text: string): void };
       },
@@ -42,10 +47,12 @@ vi.mock("./rpc/host", () => ({
   promptSaveFile: mocks.promptSaveFile,
   readTextFile: mocks.readTextFile,
   readVideoFile: mocks.readVideoFile,
+  readFilePreview: mocks.readFilePreview,
+  readPdfPage: mocks.readPdfPage,
   writeTextFile: mocks.writeTextFile,
   getImageFileData: mocks.getImageFileData,
-  openPathWithOpener: vi.fn(),
-  revealPathInFinder: vi.fn(),
+  openPathWithOpener: mocks.openPathWithOpener,
+  revealPathInFinder: mocks.revealPathInFinder,
   writeImageDataToPasteboard: vi.fn(),
   writeImageToPasteboard: vi.fn(),
   writeToClipboard: vi.fn(),
@@ -74,11 +81,12 @@ function mountViewer(
   file: string,
   useNeovim = false,
   editSession: DesktopFileViewerPanelProps["editSession"] = {},
+  editorLineWrap?: DesktopEditorLineWrap,
 ) {
   const cwd = "/workspace";
   const path = `${cwd}/${file}`;
   const rpc = {
-    getDesktopSettings: vi.fn().mockResolvedValue({ useNeovim, fileOpeners: [] }),
+    getDesktopSettings: vi.fn().mockResolvedValue({ useNeovim, editorLineWrap, fileOpeners: [] }),
     getFileContents: vi.fn().mockResolvedValue({ content: "Remote file" }),
     getImageFileData: vi.fn().mockResolvedValue({ mimeType: "image/png", data: "AA==" }),
   };
@@ -172,6 +180,57 @@ async function editor() {
   await vi.waitFor(() => expect(mocks.fileCodeView).toHaveBeenCalled());
   return mocks.fileCodeView.mock.calls[0][1];
 }
+
+it.each([
+  ["README.md", true],
+  ["notes.MARKDOWN", true],
+  ["main.ts", false],
+  ["notes.txt", false],
+] as const)("applies line wrapping changes to an open %s", async (file, markdown) => {
+  const view = mountViewer(file);
+  try {
+    const props = await editor();
+    expect(props.wrap).toBe(markdown);
+    for (const [editorLineWrap, expected] of [
+      ["always", true],
+      ["never", false],
+      ["markdown", markdown],
+    ] as const) {
+      window.dispatchEvent(
+        new CustomEvent("camber:desktop-settings-changed", {
+          detail: { editorLineWrap, fileOpeners: [] },
+        }),
+      );
+      await tick();
+      expect(props.wrap).toBe(expected);
+    }
+    expect(view.rpc.getFileContents).toHaveBeenCalledTimes(1);
+  } finally {
+    await view.dispose();
+  }
+});
+
+it("applies saved wrapping to recovered drafts without reopening the remote file", async () => {
+  const view = mountViewer(
+    "notes.md",
+    true,
+    {
+      expired: true,
+      draft: { original: "original", contents: "unsaved" },
+      neovimID: "expired-id",
+    },
+    "never",
+  );
+  try {
+    const props = await editor();
+    await vi.waitFor(() => expect(props).toMatchObject({ content: "unsaved", wrap: false }));
+    expect(view.rpc.getFileContents).not.toHaveBeenCalled();
+    expect(view.api.camberEditorWatch).not.toHaveBeenCalled();
+    expect(view.api.camberEditorOpen).not.toHaveBeenCalled();
+  } finally {
+    await view.dispose();
+  }
+});
 
 it("edits remote Markdown, previews the draft, and saves through the captured helper", async () => {
   const view = mountViewer("docs/notes.md");
@@ -486,7 +545,69 @@ it("releases an unplayable video and suggests the default app", async () => {
   expect(revoke).toHaveBeenCalledOnce();
 });
 
+it("displays linked PDFs one page at a time", async () => {
+  mocks.readPdfPage.mockResolvedValue({ pages: 2, data: "AAAA" });
+  const { panel, target } = mountLocal("/tmp/demo.PDF");
+  try {
+    const next = await vi.waitUntil(() =>
+      target.querySelector<HTMLButtonElement>('[aria-label="Next page"]'),
+    );
+    expect(mocks.readPdfPage).toHaveBeenCalledWith("/tmp/demo.PDF", 1);
+    next.click();
+    await vi.waitFor(() => expect(next.disabled).toBe(true));
+    expect(mocks.readPdfPage).toHaveBeenLastCalledWith("/tmp/demo.PDF", 2);
+    expect(target.querySelector("img")?.alt).toContain("page 2");
+    expect(mocks.openPathWithOpener).not.toHaveBeenCalled();
+  } finally {
+    await unmount(panel);
+  }
+});
+
+it("previews an application without launching it and reveals it only on request", async () => {
+  const path = "/tmp/Test Build.app";
+  mocks.readFilePreview.mockResolvedValueOnce(new ArrayBuffer(0));
+  const { panel, target } = mountLocal(path);
+  try {
+    await vi.waitFor(() => expect(target.textContent).toContain("Reveal in Finder"));
+    expect(mocks.readFilePreview).toHaveBeenCalledWith(path);
+    expect(mocks.revealPathInFinder).not.toHaveBeenCalled();
+    Array.from(target.querySelectorAll("button"))
+      .find((b) => b.textContent?.includes("Reveal in Finder"))
+      ?.click();
+    expect(mocks.revealPathInFinder).toHaveBeenCalledExactlyOnceWith(path);
+    expect(mocks.openPathWithOpener).not.toHaveBeenCalled();
+    expect(mocks.readTextFile).not.toHaveBeenCalled();
+  } finally {
+    await unmount(panel);
+  }
+});
+
+it("keeps linked HTML in nested sandboxed frames without exposing the parent", async () => {
+  const source = '<h1>Gallery</h1></iframe><script>alert("test")</script>';
+  mocks.readFilePreview.mockResolvedValueOnce(new TextEncoder().encode(source).buffer);
+  const { panel, target } = mountLocal("/tmp/gallery.html", true);
+  try {
+    const frame = await vi.waitUntil(() => target.querySelector("iframe"));
+    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    const doc = new DOMParser().parseFromString(frame.srcdoc, "text/html");
+    expect(doc.querySelector("script")).toBeNull();
+    const inner = doc.querySelector("iframe");
+    expect(inner?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(inner?.srcdoc).toContain("default-src 'none'");
+    expect(inner?.srcdoc).toContain(source);
+    expect(mocks.readTextFile).not.toHaveBeenCalled();
+  } finally {
+    await unmount(panel);
+  }
+});
+
 async function openVideo(path: string) {
+  const view = mountLocal(path);
+  const video = await vi.waitUntil(() => view.target.querySelector("video"));
+  return { ...view, video };
+}
+
+function mountLocal(path: string, previewHtml = false) {
   const target = document.createElement("div");
   const create = vi.fn(() => "blob:clip");
   const revoke = vi.fn();
@@ -509,6 +630,7 @@ async function openVideo(path: string) {
     target,
     props: {
       path,
+      previewHtml,
       openToken: 1,
       focusToken: 1,
       editSession: {},
@@ -516,8 +638,7 @@ async function openVideo(path: string) {
       onNeovimExit: vi.fn(),
     },
   });
-  const video = await vi.waitUntil(() => target.querySelector("video"));
-  return { panel, target, video, create, revoke };
+  return { panel, target, create, revoke };
 }
 
 it("recovers an inactive expired draft locally and preserves it if the save panel is cancelled", async () => {

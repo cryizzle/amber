@@ -38,6 +38,7 @@ resources/VERSION
 
 # files generated
 node_modules
+.pnpm-store/
 build
 ui/**/dist/
 ui/**/tsconfig.build.tsbuildinfo
@@ -99,4 +100,5 @@ license-check-output/
 coverage.out
 /.codex
 
+.amber/settings.local.yaml
 .camber/settings.local.yaml

@@ -206,11 +206,25 @@ func (s *Server) RecordInstalledRegistryAgentServer(ctx context.Context, name st
 	return recorder.RecordInstalledRegistryAgentServer(ctx, name, cfg)
 }
 
+// Never present cached ACP models or permission modes as native choices,
+// or overwrite those defaults for a downgraded desktop.
+func (s *Server) configCacheKey(ctx context.Context, name string) string {
+	if name == "claude-acp" || name == "codex-acp" {
+		if agents, err := s.AgentServers(ctx); err == nil && agents[name].Type == assistantConfigAgentServerTypeNative {
+			return "native:" + name
+		}
+	}
+	return name
+}
+
 func (s *Server) GetConfigCache(ctx context.Context, req *methods.ACPNavGetConfigCacheParams, _ *glsp.Context) (methods.ACPNavConfigCacheState, error) {
 	if s.store == nil {
 		return methods.ACPNavConfigCacheState{}, sql.ErrConnDone
 	}
-	entry, err := s.store.GetConfigCache(ctx, req.AgentServer)
+	entry, err := s.store.GetConfigCache(ctx, s.configCacheKey(ctx, req.AgentServer))
+	if entry != nil {
+		entry.AgentServer = normalizeAgentServerName(req.AgentServer)
+	}
 	if err != nil {
 		return methods.ACPNavConfigCacheState{}, err
 	}
@@ -221,7 +235,12 @@ func (s *Server) UpsertConfigCache(ctx context.Context, req *methods.ACPNavUpser
 	if s.store == nil {
 		return methods.ACPNavConfigCacheState{}, sql.ErrConnDone
 	}
-	entry, err := s.store.UpsertConfigCache(ctx, *req)
+	params := *req
+	params.AgentServer = s.configCacheKey(ctx, req.AgentServer)
+	entry, err := s.store.UpsertConfigCache(ctx, params)
+	if entry != nil {
+		entry.AgentServer = normalizeAgentServerName(req.AgentServer)
+	}
 	if err != nil {
 		return methods.ACPNavConfigCacheState{}, err
 	}
@@ -427,6 +446,19 @@ func (s *Server) createWorktree(ctx context.Context, req *methods.ACPNavCreateWo
 	}
 	s.NotifyDidChange(ctx, gCtx)
 	return project, nil
+}
+
+// SetConversationIdleCheck installs the current owner's guard on this store.
+// It runs under the write lock and must not re-enter the store.
+func (s *Server) SetConversationIdleCheck(check func(id string) error) {
+	if s.store == nil {
+		return
+	}
+	if check == nil {
+		s.store.conversationIdleCheck.Store(nil)
+		return
+	}
+	s.store.conversationIdleCheck.Store(&check)
 }
 
 func (s *Server) RemoveProject(ctx context.Context, req *methods.ACPNavRemoveProjectParams, gCtx *glsp.Context) (methods.ACPNavState, error) {

@@ -26,9 +26,9 @@ use tauri::{
 
 use crate::updater::DesktopUpdaterState;
 
-const ASSISTANT_CONFIG_FILE_NAME: &str = "assistant.json";
+const ASSISTANT_CONFIG_FILE_NAME: &str = "assistant-v2.json";
 const ASSISTANT_CONFIG_SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/appleton/amber/main/schemas/assistant/v1.json";
+    "https://raw.githubusercontent.com/appleton/amber/main/schemas/assistant/v2.json";
 pub const SETTINGS_CHANGED_EVENT: &str = "camber:desktop-settings-changed";
 pub const OPEN_SETTINGS_PANEL_EVENT: &str = "camber:desktop-open-settings-panel";
 pub const NEW_CONVERSATION_EVENT: &str = "camber:desktop-new-conversation";
@@ -77,6 +77,8 @@ pub const NAVIGATE_FORWARD_MENU_ID: &str = "camber-navigate-forward";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const MAX_TEXT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_VIDEO_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 // Matches VS Code's binary sniff window: NUL bytes past this offset can occur
 // in legitimate source files (e.g. NUL used as a string-literal separator).
 const BINARY_SNIFF_BYTES: usize = 512;
@@ -116,6 +118,8 @@ pub struct DesktopSettings {
     code_font_family: String,
     #[serde(default = "default_code_font_size")]
     code_font_size: u16,
+    #[serde(default)]
+    editor_line_wrap: DesktopEditorLineWrap,
     #[serde(default = "default_cursor_blink")]
     editor_cursor_blink: bool,
     #[serde(default)]
@@ -167,11 +171,13 @@ impl DesktopSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettingsResponse {
+    native_providers_enabled: bool,
     theme_preference: DesktopThemePreference,
     chat_font_size: u16,
     code_font_family: String,
     code_font_families: Vec<String>,
     code_font_size: u16,
+    editor_line_wrap: DesktopEditorLineWrap,
     editor_cursor_blink: bool,
     use_neovim: bool,
     terminal_font_family: String,
@@ -266,6 +272,15 @@ pub enum DesktopThemePreference {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub enum DesktopEditorLineWrap {
+    Always,
+    Never,
+    #[default]
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DesktopTerminalCursorStyle {
     #[default]
     Block,
@@ -302,6 +317,7 @@ impl Default for DesktopSettings {
             chat_font_size: DEFAULT_CHAT_FONT_SIZE,
             code_font_family: default_code_font_family(),
             code_font_size: DEFAULT_CODE_FONT_SIZE,
+            editor_line_wrap: DesktopEditorLineWrap::default(),
             editor_cursor_blink: default_cursor_blink(),
             use_neovim: false,
             terminal_font_family: default_terminal_font_family(),
@@ -418,11 +434,13 @@ pub async fn set_desktop_code_preferences(
     app_handle: AppHandle,
     code_font_family: String,
     code_font_size: u16,
+    editor_line_wrap: DesktopEditorLineWrap,
 ) -> Result<DesktopSettingsResponse, String> {
     let settings = set_code_preferences(
         read_settings(&app_handle)?,
         &code_font_family,
         code_font_size,
+        editor_line_wrap,
     )?;
     write_and_emit_settings(&app_handle, settings).await
 }
@@ -650,17 +668,29 @@ pub fn open_path_with_opener(
     }
 }
 
-fn assistant_config_path() -> Result<PathBuf, String> {
-    if let Ok(path) = env::var("CAMBER_ASSISTANT_CONFIG_PATH") {
-        if !path.is_empty() {
-            return Ok(PathBuf::from(path));
-        }
-    }
+fn native_providers_enabled() -> bool {
+    env::var("AMBER_NATIVE_PROVIDERS").as_deref() != Ok("0")
+}
 
-    let config_home = default_config_home()?;
-    Ok(crate::config_directory::prepare(&config_home)
-        .map_err(|err| format!("Unable to prepare config directory: {err}"))?
-        .join(ASSISTANT_CONFIG_FILE_NAME))
+fn assistant_config_path() -> Result<PathBuf, String> {
+    let original = match env::var("CAMBER_ASSISTANT_CONFIG_PATH") {
+        Ok(path) if !path.is_empty() => PathBuf::from(path),
+        _ => crate::config_directory::prepare(&default_config_home()?)
+            .map_err(|err| format!("Unable to prepare config directory: {err}"))?
+            .join("assistant.json"),
+    };
+    if original.file_name().and_then(|s| s.to_str()) != Some("assistant.json")
+        || !native_providers_enabled()
+    {
+        return Ok(original);
+    }
+    // The helper imports v1. If parsing failed, open the file to repair
+    // instead of seeding an empty v2 that would prevent a retry.
+    let current = original.with_file_name(ASSISTANT_CONFIG_FILE_NAME);
+    if original.exists() && !current.exists() {
+        return Ok(original);
+    }
+    Ok(current)
 }
 
 fn default_config_home() -> Result<PathBuf, String> {
@@ -685,9 +715,13 @@ fn ensure_assistant_config_file(path: &Path) -> Result<(), String> {
     }
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
-            let config = format!(
-                "{{\n  \"$schema\": \"{ASSISTANT_CONFIG_SCHEMA_URL}\",\n  \"agent_servers\": {{}}\n}}\n"
-            );
+            let schema = if native_providers_enabled() {
+                ASSISTANT_CONFIG_SCHEMA_URL
+            } else {
+                "https://raw.githubusercontent.com/appleton/amber/main/schemas/assistant/v1.json"
+            };
+            let config =
+                format!("{{\n  \"$schema\": \"{schema}\",\n  \"agent_servers\": {{}}\n}}\n");
             file.write_all(config.as_bytes()).map_err(|err| {
                 // Drop the partially written file so a later attempt does not
                 // treat it as an already initialized config.
@@ -871,13 +905,25 @@ pub fn list_directory_subtree(
 }
 
 #[tauri::command]
-pub fn get_image_file_data(path: String) -> Result<Option<ImageFileData>, String> {
+pub async fn get_image_file_data(
+    path: String,
+    inline_preview: Option<bool>,
+) -> Result<Option<ImageFileData>, String> {
     let mime_type = match image_mime_type(&path) {
         Some(mime_type) => mime_type,
         None => return Ok(None),
     };
     let file_path = validate_existing_file_path(&path)?;
-    let bytes = fs::read(&file_path).map_err(|err| err.to_string())?;
+    let bytes = if inline_preview.unwrap_or(false) {
+        if !file_path.is_absolute() {
+            return Err("Inline image paths must be absolute.".into());
+        }
+        read_preview_bytes(file_path, MAX_INLINE_IMAGE_BYTES, "Image").await?
+    } else {
+        tokio::fs::read(file_path)
+            .await
+            .map_err(|err| err.to_string())?
+    };
 
     Ok(Some(ImageFileData {
         data: STANDARD.encode(bytes),
@@ -886,10 +932,115 @@ pub fn get_image_file_data(path: String) -> Result<Option<ImageFileData>, String
     }))
 }
 
+#[derive(Serialize)]
+pub struct PdfPage {
+    data: String,
+    pages: usize,
+}
+
+#[tauri::command]
+pub async fn read_pdf_page(path: String, page: usize) -> Result<PdfPage, String> {
+    let path = validate_existing_file_path(&path)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        return Err("Expected a PDF file.".into());
+    }
+    let bytes = read_preview_bytes(path, MAX_PREVIEW_BYTES, "Document").await?;
+    tauri::async_runtime::spawn_blocking(move || render_pdf_page(&bytes, page))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_pdf_page(_: &[u8], _: usize) -> Result<PdfPage, String> {
+    Err("PDF preview requires macOS.".into())
+}
+
+// Only the requested page crosses IPC. Keep PDF actions and document scripts
+// out of the webview and bound the bitmap even for unusual page dimensions.
+#[cfg(target_os = "macos")]
+fn render_pdf_page(bytes: &[u8], page: usize) -> Result<PdfPage, String> {
+    use objc2::AllocAnyThread;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext,
+        NSPDFImageRep,
+    };
+    use objc2_foundation::{NSData, NSDictionary, NSPoint, NSRect, NSSize};
+    objc2::rc::autoreleasepool(|_| {
+        let failure = "Unable to preview this PDF page.";
+        let pdf = NSPDFImageRep::imageRepWithData(&NSData::with_bytes(bytes)).ok_or(failure)?;
+        let pages = usize::try_from(pdf.pageCount()).map_err(|_| failure)?;
+        if page == 0 || page > pages {
+            return Err(failure.to_string());
+        }
+        pdf.setCurrentPage((page - 1) as isize);
+        let size = pdf.bounds().size;
+        if !(size.width.is_finite()
+            && size.height.is_finite()
+            && size.width > 0.
+            && size.height > 0.)
+        {
+            return Err(failure.to_string());
+        }
+        let longest = size.width.max(size.height);
+        let pixels = |n: f64| ((n / longest * 2048.).round() as isize).max(1);
+        let (w, h) = (pixels(size.width), pixels(size.height));
+        // SAFETY: AppKit owns the buffer (null planes), dimensions are bounded
+        // and the RGBA format uses AppKit's default row stride.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(), w, h, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0)
+        }.ok_or(failure)?;
+        let context =
+            NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).ok_or(failure)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        let drawn = pdf.drawInRect(NSRect::new(NSPoint::ZERO, NSSize::new(w as f64, h as f64)));
+        NSGraphicsContext::restoreGraphicsState_class();
+        if !drawn {
+            return Err(failure.to_string());
+        }
+        // SAFETY: PNG accepts the empty default properties dictionary.
+        let data = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }
+        .ok_or(failure)?;
+        Ok(PdfPage {
+            data: STANDARD.encode(data.to_vec()),
+            pages,
+        })
+    })
+}
+
+#[tauri::command]
+pub async fn read_file_preview(path: String) -> Result<tauri::ipc::Response, String> {
+    let path = validate_file_path(&path)?;
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("app") && path.is_dir() {
+        // An application bundle is a directory. Never launch it or read its executable.
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    if !matches!(extension.to_ascii_lowercase().as_str(), "html" | "htm") {
+        return Err("Unsupported preview type.".to_string());
+    }
+    if !path.is_file() {
+        return Err("Cannot open this file. Check its location and permissions.".to_string());
+    }
+    read_preview_bytes(path, MAX_PREVIEW_BYTES, "Document")
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
 #[tauri::command]
 pub async fn read_video_file(path: String) -> Result<tauri::ipc::Response, String> {
-    use tokio::io::AsyncReadExt;
-
     let path = validate_existing_file_path(&path)?;
     let extension = path
         .extension()
@@ -902,30 +1053,37 @@ pub async fn read_video_file(path: String) -> Result<tauri::ipc::Response, Strin
         return Err("Unsupported video file type.".to_string());
     }
 
-    // The webview holds the whole clip in a Blob. Bound the read even if a
-    // screen recording is still growing after we check its size.
+    read_preview_bytes(path, MAX_VIDEO_FILE_BYTES, "Video")
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+async fn read_preview_bytes(path: PathBuf, limit: u64, kind: &str) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+
+    // Bound the read even if the file is still growing after the metadata check.
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|err| err.to_string())?;
     let size = file.metadata().await.map_err(|err| err.to_string())?.len();
     let too_large = || {
         format!(
-            "Video is too large to preview in Amber (max {} MiB).",
-            MAX_VIDEO_FILE_BYTES / 1024 / 1024
+            "{kind} is too large to preview in Amber (max {} MiB).",
+            limit / 1024 / 1024
         )
     };
-    if size > MAX_VIDEO_FILE_BYTES {
+    if size > limit {
         return Err(too_large());
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    file.take(MAX_VIDEO_FILE_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|err| err.to_string())?;
-    if bytes.len() as u64 > MAX_VIDEO_FILE_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(too_large());
     }
-    Ok(tauri::ipc::Response::new(bytes))
+    Ok(bytes)
 }
 
 pub fn build_menu<R: Runtime>(app_handle: &AppHandle<R>) -> tauri::Result<Menu<R>> {
@@ -1913,9 +2071,11 @@ fn set_code_preferences(
     mut settings: DesktopSettings,
     code_font_family: &str,
     code_font_size: u16,
+    editor_line_wrap: DesktopEditorLineWrap,
 ) -> Result<DesktopSettings, String> {
     settings.code_font_family = normalize_code_font_family(code_font_family)?;
     settings.code_font_size = normalize_code_font_size(code_font_size)?;
+    settings.editor_line_wrap = editor_line_wrap;
     Ok(settings)
 }
 
@@ -1974,11 +2134,13 @@ fn settings_response_with_openers(
     };
 
     DesktopSettingsResponse {
+        native_providers_enabled: native_providers_enabled(),
         theme_preference: settings.theme_preference,
         chat_font_size: settings.chat_font_size,
         code_font_families: code_font_families_for_setting(&settings.code_font_family),
         code_font_family: settings.code_font_family,
         code_font_size: settings.code_font_size,
+        editor_line_wrap: settings.editor_line_wrap,
         editor_cursor_blink: settings.editor_cursor_blink,
         use_neovim: settings.use_neovim,
         terminal_font_families: code_font_families_for_setting(&settings.terminal_font_family),
@@ -3005,6 +3167,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inline_image_preview_is_bounded_and_preserves_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Sidebar indicators.png");
+        let path = file.to_string_lossy().into_owned();
+        fs::write(&file, b"png").unwrap();
+        let image = get_image_file_data(path.clone(), Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.path, path);
+        assert_eq!(image.data, "cG5n");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_INLINE_IMAGE_BYTES + 1)
+            .unwrap();
+        assert!(
+            matches!(get_image_file_data(path,Some(true)).await, Err(e) if e.contains("too large"))
+        );
+        assert!(get_image_file_data("/tmp/not-image.txt".into(), Some(true))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn detects_image_mime_types() {
         assert_eq!(image_mime_type("/tmp/camber.PNG"), Some("image/png"));
@@ -3013,6 +3201,59 @@ mod tests {
             Some("image/svg+xml")
         );
         assert_eq!(image_mime_type("/tmp/camber.txt"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pdf_preview_renders_only_valid_pages() {
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = String::from("xref\n0 5\n0000000000 65535 f \n");
+        for (i, obj) in [
+            "/Type /Catalog /Pages 2 0 R",
+            "/Type /Pages /Kids [3 0 R] /Count 1",
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Resources << >> /Contents 4 0 R",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj << {obj} >> endobj\n", i + 1));
+        }
+        offsets.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str("4 0 obj << /Length 15 >>\nstream\n0 0 50 50 re f\nendstream\nendobj\n");
+        pdf.push_str(&format!(
+            "{offsets}trailer << /Root 1 0 R /Size 5 >>\nstartxref\n{}\n%%EOF\n",
+            pdf.len()
+        ));
+        let page = render_pdf_page(pdf.as_bytes(), 1).unwrap();
+        assert_eq!(page.pages, 1);
+        assert!(page.data.starts_with("iVBOR"));
+        assert!(render_pdf_page(pdf.as_bytes(), 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn document_preview_bounds_reads_and_never_opens_bundle_contents() {
+        use tauri::ipc::IpcResponse;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Amber Test.app");
+        fs::create_dir(&bundle).unwrap();
+        let result = read_file_preview(bundle.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let bytes: Vec<u8> = result.body().unwrap().deserialize().unwrap();
+        assert!(bytes.is_empty());
+        let file = tempfile::Builder::new().suffix(".HTML").tempfile().unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        file.as_file().set_len(MAX_PREVIEW_BYTES + 1).unwrap();
+        assert!(matches!(read_file_preview(path.clone()).await, Err(e) if e.contains("too large")));
+        fs::write(&path, "<p>Hello</p>").unwrap();
+        let result = read_file_preview(path).await.unwrap();
+        let bytes: Vec<u8> = result.body().unwrap().deserialize().unwrap();
+        assert_eq!(bytes, b"<p>Hello</p>");
+        assert!(read_file_preview("https://example.org/gallery.html".into())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -3269,6 +3510,7 @@ mod tests {
 
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
         assert_eq!(settings.code_font_size, DEFAULT_CODE_FONT_SIZE);
+        assert_eq!(settings.editor_line_wrap, DesktopEditorLineWrap::Markdown);
         assert!(settings.editor_cursor_blink);
     }
 
@@ -3425,11 +3667,18 @@ mod tests {
             ..DesktopSettings::default()
         };
 
-        let updated = set_code_preferences(settings, "  JetBrains Mono, monospace  ", 15).unwrap();
+        let updated = set_code_preferences(
+            settings,
+            "  JetBrains Mono, monospace  ",
+            15,
+            DesktopEditorLineWrap::Always,
+        )
+        .unwrap();
 
         assert_eq!(updated.theme_preference, DesktopThemePreference::Dark);
         assert_eq!(updated.code_font_family, "JetBrains Mono, monospace");
         assert_eq!(updated.code_font_size, 15);
+        assert_eq!(updated.editor_line_wrap, DesktopEditorLineWrap::Always);
     }
 
     #[test]
@@ -3448,7 +3697,12 @@ mod tests {
 
     #[test]
     fn code_preferences_reject_empty_font_family() {
-        let result = set_code_preferences(DesktopSettings::default(), "  ", DEFAULT_CODE_FONT_SIZE);
+        let result = set_code_preferences(
+            DesktopSettings::default(),
+            "  ",
+            DEFAULT_CODE_FONT_SIZE,
+            DesktopEditorLineWrap::Never,
+        );
 
         assert!(result.is_err());
     }
@@ -3459,12 +3713,14 @@ mod tests {
             DesktopSettings::default(),
             DEFAULT_CODE_FONT_FAMILY,
             MIN_CODE_FONT_SIZE - 1,
+            DesktopEditorLineWrap::Never,
         )
         .is_err());
         assert!(set_code_preferences(
             DesktopSettings::default(),
             DEFAULT_CODE_FONT_FAMILY,
             MAX_CODE_FONT_SIZE + 1,
+            DesktopEditorLineWrap::Never,
         )
         .is_err());
     }
@@ -3985,8 +4241,9 @@ mod tests {
 
     static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    const CONFIG_ENV_VARS: [&str; 4] = [
+    const CONFIG_ENV_VARS: [&str; 5] = [
         "CAMBER_ASSISTANT_CONFIG_PATH",
+        "AMBER_NATIVE_PROVIDERS",
         "XDG_CONFIG_HOME",
         "HOME",
         "USERPROFILE",
@@ -4036,7 +4293,23 @@ mod tests {
         let config_home = root.path().join("config");
         env::set_var("CAMBER_ASSISTANT_CONFIG_PATH", &custom);
         env::set_var("XDG_CONFIG_HOME", &config_home);
+        let current = custom.with_file_name(ASSISTANT_CONFIG_FILE_NAME);
+        assert_eq!(assistant_config_path().unwrap(), current);
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "{").unwrap();
         assert_eq!(assistant_config_path().unwrap(), custom);
+        fs::write(&current, "{}").unwrap();
+        assert_eq!(assistant_config_path().unwrap(), current);
+        env::set_var("AMBER_NATIVE_PROVIDERS", "0");
+        assert_eq!(assistant_config_path().unwrap(), custom);
+        assert!(!native_providers_enabled());
+        let fresh = root.path().join("fresh/assistant.json");
+        ensure_assistant_config_file(&fresh).unwrap();
+        assert!(fs::read_to_string(fresh)
+            .unwrap()
+            .contains("schemas/assistant/v1.json"));
+        env::remove_var("AMBER_NATIVE_PROVIDERS");
+        assert!(native_providers_enabled());
         assert!(
             !config_home.exists(),
             "explicit override must not trigger migration"
@@ -4107,6 +4380,10 @@ mod tests {
 
     #[test]
     fn ensure_assistant_config_file_seeds_valid_empty_config() {
+        let _lock = CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _guard = ConfigEnvGuard::clear();
         let temp_root = unique_temp_root("assistant-config-seed");
         let path = temp_root.join("poolside").join(ASSISTANT_CONFIG_FILE_NAME);
 

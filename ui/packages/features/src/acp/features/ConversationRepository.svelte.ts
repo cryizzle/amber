@@ -6,7 +6,6 @@ import type {
 } from "@camber/helperapi/schemas";
 import { failure, fromPromise, success, waiting, type AsyncState } from "@camber/lib/async-state";
 import { createContext } from "svelte";
-import { get } from "svelte/store";
 import { DEFAULT_AGENT_SERVER, normalizeAgentServerName } from "../agentServers";
 import { collectSubAgentDescendants } from "../conversationDescendants";
 import { normalizeACPError, type ACPRequestError } from "../errors";
@@ -27,7 +26,6 @@ import {
 } from "../navTypes";
 import { inspectProviderHistory } from "../owned/history";
 import type { OwnedOverview } from "../owned/overview";
-import type { WindowBindingPort } from "../windowBinding";
 import { titleFromPrompt } from "./session/content";
 
 type NoSetters<T> = { readonly [K in keyof T]: T[K] };
@@ -40,7 +38,6 @@ export type ACPConversationRepository = NoSetters<ACPConversationRepositoryWrite
 
 export class ACPConversationRepositoryWriter {
   private readonly api: HostScope["api"];
-  private readonly appState: HostScope["appState"];
 
   private titleOverrides = new Map<string, string>();
   private clearedDraftTitles = new Map<string, { sessionId: string; expectedTitle: string }>();
@@ -57,17 +54,8 @@ export class ACPConversationRepositoryWriter {
     this.refreshState.status === "success" ? this.refreshState.value : [],
   );
 
-  constructor(
-    private owned?: Pick<OwnedOverview, "snapshot" | "refresh">,
-    private readonly windowBinding?: WindowBindingPort,
-  ) {
-    const { api, appState } = getHostScope();
-    this.api = api;
-    this.appState = appState;
-  }
-
-  private isRemote(): boolean {
-    return get(this.appState).environment.isRemote ?? this.windowBinding?.isRemote() ?? false;
+  constructor(private owned?: Pick<OwnedOverview, "snapshot" | "refresh">) {
+    this.api = getHostScope().api;
   }
 
   async refresh({ showLoading = true }: ACPRefreshOptions = {}): Promise<void> {
@@ -181,12 +169,7 @@ export class ACPConversationRepositoryWriter {
     const session = this.sessions.find((candidate) => candidate.id === conversationId);
     const draftPromptPresent = text.trim().length > 0;
     this.draftPromptPresence.set(conversationId, draftPromptPresent);
-    if (
-      !draftPromptPresent &&
-      session?.sessionId &&
-      session.workspacePath === "CHAT" &&
-      this.isRemote()
-    ) {
+    if (!draftPromptPresent && session?.sessionId && session.workspacePath === "CHAT") {
       // An editor clear can arrive after the first turn binds. Keep its server-derived label.
       this.setDraftPromptPresence(conversationId, false);
       return;
@@ -474,18 +457,20 @@ export class ACPConversationRepositoryWriter {
   private applySessionOverrides(sessions: ACPConversationSummary[]): ACPConversationSummary[] {
     return sessions.map((session) => {
       const reset = this.clearedDraftTitles.get(session.id);
-      if (
-        session.sessionId &&
-        (!reset ||
-          reset.sessionId !== session.sessionId ||
-          reset.expectedTitle !== session.title ||
-          session.nickname)
-      ) {
+      const draftPromptPresent = this.draftPromptPresence.get(session.id);
+      // The helper can bind the session before it projects the first user message.
+      // Keep the submitted preview across that intermediate navigation snapshot.
+      const keepOverride = reset
+        ? reset.sessionId === session.sessionId && reset.expectedTitle === session.title
+        : draftPromptPresent === false &&
+          (!session.title ||
+            session.title === "New conversation" ||
+            session.title === "Untitled Conversation");
+      if (session.sessionId && (session.nickname || !keepOverride)) {
         this.clearedDraftTitles.delete(session.id);
         this.titleOverrides.delete(session.id);
       }
       const title = this.titleOverrides.get(session.id);
-      const draftPromptPresent = this.draftPromptPresence.get(session.id);
       const withDraftPromptPresence =
         draftPromptPresent === undefined ? session : { ...session, draftPromptPresent };
       return title && !session.nickname
@@ -529,9 +514,8 @@ export { getACPConversationContext };
 
 export function setACPConversationContext(
   owned?: Pick<OwnedOverview, "snapshot" | "refresh">,
-  windowBinding?: WindowBindingPort,
 ): ACPConversationRepositoryWriter {
-  const repo = new ACPConversationRepositoryWriter(owned, windowBinding);
+  const repo = new ACPConversationRepositoryWriter(owned);
   setACPConversationRepositoryContext(repo.publicAPI());
   return repo;
 }

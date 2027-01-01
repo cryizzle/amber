@@ -20,6 +20,7 @@
   import ConversationStatus from "./ConversationStatus.svelte";
   import { remoteRowState } from "./remoteConversations";
   import { workspaceBlocked, workspaceHeading, workspaceTitle } from "./workspaceOrder";
+  import { getWorkspaceActions } from "../hosts/workspaceActions.svelte";
   import { getAcpSidebarController } from "./SidebarController.svelte";
   import { suppressContextMenu } from "./contextMenuHelpers";
 
@@ -63,12 +64,13 @@
     sidebar.renameTarget?.kind === "branch" &&
       sidebar.renameTarget.path === worktree.path &&
       sidebar.renameTarget.hostId === host?.id
-      ? sidebar.renameTarget.branch
+      ? sidebar.renameTarget
       : undefined,
   );
   const offline = $derived(!!host && !host.online);
   const github = getACPGithubRepo();
-  const branchChange = $derived(sidebar.branchChange(worktree.path, host?.id));
+  const branches = getWorkspaceActions();
+  const branchChange = $derived(branches?.branchChange(worktree.path, host?.id));
   const githubStatus = $derived(
     branchChange
       ? undefined
@@ -98,13 +100,16 @@
   });
   const worktreeBusy = $derived(worktree.busy);
   const worktreeBlocked = $derived(workspaceBlocked(worktree));
-  const worktreeBusyTooltip = $derived(
-    worktreeBusy === "running_setup"
-      ? "Running setup…"
-      : worktreeBusy === "tearing_down"
-        ? "Tearing down…"
-        : undefined,
-  );
+  const worktreeBusyTooltip = $derived.by(() => {
+    switch (worktreeBusy) {
+      case "creating":
+        return "Creating workspace…";
+      case "running_setup":
+        return "Running setup…";
+      case "tearing_down":
+        return "Tearing down…";
+    }
+  });
   const worktreeBusyLabelText = $derived(
     worktreeBusy && !worktreeBusyTooltip ? worktreeBusyLabel(worktreeBusy) : "",
   );
@@ -150,16 +155,17 @@
           {/if}
         </span>
         {#if editingBranch}
-          <span class="flex min-w-0 flex-1 font-mono text-[12px]">
+          <span class="flex min-w-0 flex-1">
             <RenamableLabel
-              value={editingBranch}
+              value={editingBranch.branch}
+              selectionStart={editingBranch.selectionStart}
               ariaLabel="Rename branch"
               onSubmit={(name) => sidebar.commitRename(name)}
               onCancel={() => sidebar.cancelRename()}
             />
           </span>
         {:else}
-          <span class="truncate font-mono text-[12px]">{workspaceLabel}</span>
+          <span class="truncate">{workspaceLabel}</span>
         {/if}
         {#if host}
           {@const icon = host.icon ?? HOST_DEFAULT_ICON}
@@ -228,11 +234,22 @@
             <ConversationStatus {...collapsedStatus} workingLabel="Workspace responding" />
           </span>
         {/if}
+        <button
+          type="button"
+          class="text-psx-icon outline-hidden hover:bg-psx-menu-hover-background focus-visible:outline-psx-focus relative hidden size-6 shrink-0 items-center justify-center rounded-[6px] last:-mr-1 focus-visible:flex focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50 group-hover/wthead:flex group-has-[:focus-visible]/wthead:flex"
+          aria-label={`New conversation in ${heading}`}
+          title="New Conversation"
+          disabled={offline || (!host && sidebar.isLoading) || worktreeBlocked}
+          onclick={onNewConversation}
+          oncontextmenu={suppressContextMenu}
+        >
+          <Icon name="new" size={14} />
+        </button>
         {#if worktree.isWorktree}
           <button
             type="button"
             class={[
-              "text-psx-icon outline-hidden hover:bg-psx-menu-hover-background focus-visible:outline-psx-focus relative size-6 shrink-0 items-center justify-center rounded-[6px] focus-visible:flex focus-visible:outline-2 disabled:opacity-50",
+              "text-psx-icon outline-hidden hover:bg-psx-menu-hover-background focus-visible:outline-psx-focus relative -mr-1 size-6 shrink-0 items-center justify-center rounded-[6px] focus-visible:flex focus-visible:outline-2 disabled:opacity-50",
               worktree.deleteRequested
                 ? "flex"
                 : "hidden group-hover/wthead:flex group-has-[:focus-visible]/wthead:flex",
@@ -250,17 +267,6 @@
             {/if}
           </button>
         {/if}
-        <button
-          type="button"
-          class="text-psx-icon outline-hidden hover:bg-psx-menu-hover-background focus-visible:outline-psx-focus relative -mr-1 hidden size-6 shrink-0 items-center justify-center rounded-[6px] focus-visible:flex focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50 group-hover/wthead:flex group-has-[:focus-visible]/wthead:flex"
-          aria-label={`New conversation in ${heading}`}
-          title="New Conversation"
-          disabled={offline || (!host && sidebar.isLoading) || worktreeBlocked}
-          onclick={onNewConversation}
-          oncontextmenu={suppressContextMenu}
-        >
-          <Icon name="new" size={14} />
-        </button>
       </div>
     {/if}
   </div>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import StreamingSequenceLoader from "../ui/StreamingSequenceLoader.svelte";
   import type { FederatedComposer } from "../hosts/FederatedWorkspaces.svelte";
+  import { getWorkspaceActions } from "../hosts/workspaceActions.svelte";
   import type { WorkspaceCreation } from "../hosts/WorkspaceCreation.svelte";
   import Icon, { type IconName } from "@camber/components/icon";
   import { getUnknownErrorMessage } from "@camber/lib/errors";
@@ -48,6 +49,7 @@
   import { toolActivityFrom } from "../SessionEventsState.svelte";
   import AssistantTerminalView from "../AssistantTerminalView.svelte";
   import RegistryAgentIcon from "../RegistryAgentIcon.svelte";
+  import PaneProvider from "./PaneProvider.svelte";
   import AcpChatPane from "./ChatPane.svelte";
   import SubagentChatPane from "./SubagentChatPane.svelte";
   import DesktopFilesTree from "./DesktopFilesTree.svelte";
@@ -85,6 +87,7 @@
   import {
     type ClosedDesktopTab,
     desktopWorkspaceLayoutKey,
+    isDesktopChatLayoutKey,
     isWorkspaceDraft,
     type DesktopSplitsCache,
     type DesktopSplitsEntry,
@@ -184,7 +187,7 @@
     activeConversationId?: string | null;
     conversationFocusToken?: number;
     restoreWorkspace?: boolean;
-    onNewWorkspaceDraft?: () => unknown;
+    onNewWorkspaceDraft?: () => string | null | void | Promise<string | null | void>;
     onActiveConversationIdChange?: (key: string | null) => void;
     onNewTabAvailabilityChange?: (availability: DesktopNewTabAvailability) => void;
     navigationRequest?: DesktopSplitNavigationRequest;
@@ -208,6 +211,7 @@
 
   interface FileCreateOptions {
     path: string;
+    previewHtml?: boolean;
     cwd?: string;
     line?: number;
     column?: number;
@@ -301,6 +305,7 @@
   }: Props = $props();
 
   const acp = getACPContext();
+  const workspaceActions = getWorkspaceActions();
   const registry = getACPAgentRegistryRepo();
   const projects = getACPProjectRepo();
   const conversations = getACPConversationRepo();
@@ -340,12 +345,15 @@
   const delegate: SplitsDelegate<SplitsController> = {
     canCloseTab(controller, tabId) {
       const target = splitsCache.entryForController(controller);
-      if (!target) return true;
-      // Read the active layout's reactive descriptors so closing a chat in
-      // another surface also updates this tab bar's close buttons.
-      const tabs = target === entry ? descriptors : target.descriptors;
-      if (tabs[tabId]?.kind !== "chat") return true;
-      return allDesktopTabIds(target).some((id) => id !== tabId && tabs[id]?.kind === "chat");
+      const tab = (target === entry ? descriptors : target?.descriptors)?.[tabId];
+      if (tab?.kind !== "chat") return true;
+      // The startup placeholder has no session to replace yet.
+      if (!tab.conversationId) return false;
+      // A draft can own a checkout or push in progress before its workspace exists.
+      return (
+        !workspaceComposer?.federation.workspacePushes.has(tab.conversationId) &&
+        !workspaceActions?.creations.has(tab.conversationId)
+      );
     },
     shouldCloseTab(controller, tab, paneId) {
       if (tab.isClosable === false) return false;
@@ -412,10 +420,19 @@
         targetEntry.lastClosedTab = closedTab;
       }
       removeDescriptor(targetEntry, tabId);
-      if (descriptor?.kind === "chat" && pendingChatClose !== targetEntry) {
-        pendingChatClose = targetEntry;
+      const restored = controller.selectedTab(paneId)?.id;
+      if (
+        restored &&
+        targetEntry.lastFocusedTab === tabId &&
+        controller.focusedPaneId === paneId &&
+        activeDesktopController(targetEntry) === controller &&
+        (descriptor?.kind !== "chat" || targetEntry.descriptors[restored]?.kind !== "chat")
+      ) {
+        requestDesktopTabFocus(targetEntry, controller, paneId, restored);
+      }
+      if (descriptor?.kind === "chat" && pendingChatClose?.entry !== targetEntry) {
         // A move between surfaces closes and recreates the tab synchronously.
-        queueMicrotask(() => {
+        const replacement = Promise.resolve().then(() => {
           pendingChatClose = undefined;
           if (entry !== targetEntry || targetEntry.disposed || targetEntry.cacheKey !== layoutKey)
             return;
@@ -424,7 +441,7 @@
             (id) => targetEntry.descriptors[id]?.kind === "chat",
           );
           if (!remaining.length) {
-            void onNewWorkspaceDraft();
+            return onNewWorkspaceDraft();
           } else {
             // Prefer the next chat in the pane the user just closed a tab in.
             // Other splits may also have a selected chat.
@@ -436,9 +453,27 @@
                     const owner = controllerForTab(targetEntry, id);
                     return owner?.allPaneIds.some((pane) => owner.selectedTab(pane)?.id === id);
                   });
-            focusWorkspaceTab(targetEntry, selected ?? remaining[0]!);
+            const chatId = selected ?? remaining[0]!;
+            const chat = targetEntry.descriptors[chatId];
+            if (
+              sibling &&
+              !remaining.includes(sibling) &&
+              chat?.kind === "chat" &&
+              chat.conversationId
+            ) {
+              // Keep the workspace's chat binding valid without navigating
+              // away from the file or terminal restored by the close.
+              targetEntry.lastChatTab = chatId;
+              previousConversationId = chat.conversationId;
+              onActiveConversationIdChange?.(chat.conversationId);
+              schedulePersistDesktopLayout();
+            } else {
+              focusWorkspaceTab(targetEntry, chatId);
+            }
+            return chat?.kind === "chat" ? chat.conversationId : undefined;
           }
         });
+        pendingChatClose = { entry: targetEntry, replacement };
       }
       if (descriptor?.kind === "terminal" && descriptor.terminalId) {
         void deleteTerminal(descriptor.terminalId);
@@ -695,7 +730,9 @@
   let pendingGithubCreateOptions: GithubCreateOptions | undefined;
   let pendingDiffCreateOptions: DiffCreateOptions | undefined;
   let pendingChatId: string | undefined;
-  let pendingChatClose: DesktopSplitsEntry | undefined;
+  let pendingChatClose:
+    | { entry: DesktopSplitsEntry; replacement: Promise<string | null | void> }
+    | undefined;
   let pendingSubagentCreateOptions: SubagentCreateOptions | undefined;
   let diffOpenRequest = $state.raw<DiffOpenRequest>();
   let fileOpenToken = 0;
@@ -747,8 +784,7 @@
         continue;
       if (!row || acp.getSessionByConversationId(row.id)) continue;
       untrack(() => {
-        const isChat =
-          current.cacheKey === desktopWorkspaceLayoutKey(hostId, ACP_CHAT_WORKSPACE_PATH);
+        const isChat = isDesktopChatLayoutKey(current.cacheKey);
         if (row.sessionId) {
           void acp
             .loadSessionRecord(
@@ -780,7 +816,7 @@
             $appState.homeDirectory || $appState.defaultCwd,
           )
         : (row?.workspacePath ?? (session?.isChat ? ACP_CHAT_WORKSPACE_PATH : session?.pendingCwd));
-    if (path) return desktopWorkspaceLayoutKey(hostId, path) === key;
+    if (path) return desktopWorkspaceLayoutKey(hostId, path, id) === key;
     return !!row || !!session || conversations.refreshState?.status === "loading";
   }
 
@@ -973,10 +1009,15 @@
     };
   });
 
+  // On a switch the props already describe the incoming layout when we save
+  // the outgoing one. Keep the panel state that was rendered with its tabs.
+  function currentPanelState() {
+    return { rightSidebarVisible, bottomPanelVisible, activeSurface };
+  }
+  let renderedPanelState = untrack(currentPanelState);
   $effect(() => {
-    rightSidebarVisible;
-    bottomPanelVisible;
-    activeSurface;
+    if (entry?.cacheKey !== layoutKey) return;
+    renderedPanelState = currentPanelState();
     schedulePersistDesktopLayout();
   });
 
@@ -1855,7 +1896,7 @@
     mainController.updateTab(chatTabId, {
       title: chatTitle(activeConversationId ?? undefined),
       icon: "agent",
-      isClosable: true,
+      isClosable: !workspaceCreation,
     });
 
     const nextEntry: DesktopSplitsEntry = {
@@ -1883,9 +1924,7 @@
     const saved = readStoredDesktopLayout(key);
     const layout =
       saved ??
-      (shouldApplyStoredDefaultDesktopLayout(
-        key === desktopWorkspaceLayoutKey(hostId, ACP_CHAT_WORKSPACE_PATH),
-      )
+      (shouldApplyStoredDefaultDesktopLayout(isDesktopChatLayoutKey(key))
         ? readStoredDefaultDesktopLayout()
         : undefined);
     if (!layout) return undefined;
@@ -2993,6 +3032,7 @@
     const controller = currentEntry.mainController;
     const options: FileCreateOptions = {
       path,
+      previewHtml: detail?.previewHtml,
       cwd: filesRootPath,
       line: detail?.line,
       column: detail?.column,
@@ -3001,6 +3041,17 @@
 
     const existingTabId = fileTabIdForPath(currentEntry, controller, path);
     if (existingTabId) {
+      // A link to an open document must never replace an editor with unsaved changes.
+      const edit = currentEntry.fileEdits?.get(existingTabId);
+      if (
+        edit?.draft ||
+        edit?.pendingSave ||
+        edit?.neovimID ||
+        edit?.pendingBackend ||
+        edit?.pendingInput
+      ) {
+        options.previewHtml = false;
+      }
       setFileDescriptorForTab(currentEntry, existingTabId, options);
       controller.updateTab(existingTabId, fileViewerTabOptions(path));
       controller.selectTab(existingTabId);
@@ -3059,6 +3110,7 @@
     setDescriptor(targetEntry, tabId, {
       kind: "file",
       path: options.path,
+      previewHtml: options.previewHtml,
       cwd: options.cwd,
       line: options.line,
       column: options.column,
@@ -3196,6 +3248,22 @@
     if ((detail?.hostId ?? "local") === hostId) openDesktopDiffTab(detail);
   }
 
+  export function closeConversationForRemoval(owner: string, id: string) {
+    const target = entry;
+    if (hostId !== owner || activeConversationId !== id || !target || target.cacheKey !== layoutKey)
+      return;
+    const tab = chatTabFor(target, id);
+    if (!tab) return;
+    // Only ordinary closes belong in Reopen Closed Tab.
+    const previous = target.lastClosedTab;
+    if (!controllerForTab(target, tab)?.closeTab(tab)) return;
+    target.lastClosedTab =
+      previous?.descriptor.kind === "chat" && previous.descriptor.conversationId === id
+        ? undefined
+        : previous;
+    return pendingChatClose?.replacement;
+  }
+
   function closeActiveDesktopTab(): boolean {
     const currentEntry = entry;
     if (!currentEntry) return false;
@@ -3206,7 +3274,7 @@
 
     const selectedTab = controller.selectedTab(paneId);
     if (!selectedTab) return false;
-    // Consume the shortcut even when the last conversation is protected, so the window stays open.
+    // Consume the shortcut even if a workspace is still being created.
     controller.closeTab(selectedTab.id, paneId);
     return true;
   }
@@ -3219,10 +3287,10 @@
     currentEntry.lastClosedTab = undefined;
     if (closedTab.descriptor.kind === "chat") {
       const id = closedTab.descriptor.conversationId;
-      const existing =
-        chatTabFor(currentEntry, id) ?? (isDraft(id) ? workspaceDraftTab(currentEntry) : undefined);
-      if (existing) {
-        focusWorkspaceTab(currentEntry, existing);
+      // Closing the final draft opens a blank one. Reuse its slot with the
+      // closed conversation ID so the original prompt is restored too.
+      if (chatTabFor(currentEntry, id) || (isDraft(id) && workspaceDraftTab(currentEntry))) {
+        openWorkspaceChat(currentEntry, id);
         return true;
       }
     }
@@ -3720,16 +3788,25 @@
   }
 
   let previousTarget: DesktopSplitsEntry | undefined;
+  let previousConversationId: string | null = null;
   $effect(() => {
     const target = entry;
     const id = activeConversationId;
     const key = layoutKey;
     const token = conversationFocusToken;
-    if (!target || !id || target.cacheKey !== key) return;
+    if (!target || target.cacheKey !== key) return;
+    if (!id) {
+      previousConversationId = null;
+      return;
+    }
     untrack(() => {
       const switched = previousTarget !== target;
       const requested = splitsCache.lastConversationFocusToken !== token;
+      // The workspace key reads the conversation list. Refreshing it during
+      // a turn can rerun this effect while the user is viewing another tab.
+      if (!switched && !requested && previousConversationId === id) return;
       previousTarget = target;
+      previousConversationId = id;
       splitsCache.lastConversationFocusToken = token;
       const tab = chatTabFor(target, id);
       if (
@@ -4113,9 +4190,7 @@
     { shapeOnly = false }: { shapeOnly?: boolean } = {},
   ): PersistedDesktopLayout | undefined {
     return captureDesktopSplitsLayout(targetEntry, {
-      rightSidebarVisible,
-      bottomPanelVisible,
-      activeSurface,
+      ...(targetEntry.cacheKey === layoutKey ? currentPanelState() : renderedPanelState),
       // The default layout is a template reused across worktrees; persisting a
       // terminal's worktree/cwd there would leak one conversation's paths into
       // every other. Conversation layouts keep their own paths.
@@ -4476,36 +4551,38 @@
     data-desktop-tab-content-tab-id={tabId}
   >
     {#if descriptor?.kind === "chat"}
-      <AcpChatPane
-        chrome={{
-          sidebar: {
-            collapsed: sidebarCollapsed,
-            width: desktopSidebarWidth,
-            onExpand: () => onExpandSidebar?.(),
-          },
-          header: "none",
-          terminal: { surface: "external", open: openExternalTerminal },
-          frame: "plain",
-        }}
-        {promptBanners}
-        {promptCommandItems}
-        {promptMenus}
-        {promptFooterLeading}
-        activeConversationId={descriptor.conversationId ?? null}
-        shortcutsActive={(descriptor.conversationId ?? null) === activeConversationId &&
-          isSelected &&
-          isFocusedDesktopPane(surface, paneId)}
-        markReadWhenVisible={isSelected &&
-          (surface === "main" || isDesktopAuxiliarySurfaceVisible(surface))}
-        onActiveConversationIdChange={(id) => handleChatActiveConversationIdChange(tabId, id)}
-        {onNewConversation}
-        {workspaceComposer}
-        {pickerDraftTargets}
-        promptTarget={(descriptor.conversationId ?? null) === activeConversationId && isSelected}
-        {workspaceCreation}
-        {onAddProject}
-        {onShowAgentSettings}
-      />
+      {@const isActiveConversation = (descriptor?.conversationId ?? null) === activeConversationId}
+      <PaneProvider
+        {isActiveConversation}
+        {isSelected}
+        isSurfaceVisible={surface === "main" || isDesktopAuxiliarySurfaceVisible(surface)}
+        isFocused={isFocusedDesktopPane(surface, paneId)}
+      >
+        <AcpChatPane
+          chrome={{
+            sidebar: {
+              collapsed: sidebarCollapsed,
+              width: desktopSidebarWidth,
+              onExpand: () => onExpandSidebar?.(),
+            },
+            header: "none",
+            terminal: { surface: "external", open: openExternalTerminal },
+            frame: "plain",
+          }}
+          {promptBanners}
+          {promptCommandItems}
+          {promptMenus}
+          {promptFooterLeading}
+          activeConversationId={descriptor?.conversationId ?? null}
+          onActiveConversationIdChange={(id) => handleChatActiveConversationIdChange(tabId, id)}
+          {onNewConversation}
+          {workspaceComposer}
+          {pickerDraftTargets}
+          {workspaceCreation}
+          {onAddProject}
+          {onShowAgentSettings}
+        />
+      </PaneProvider>
     {:else if descriptor?.kind === "subagent-chat"}
       <SubagentChatPane
         conversationId={descriptor.conversationId}
@@ -4553,6 +4630,7 @@
         {@const DesktopFileViewerPanel = desktopFileViewerPanel}
         <DesktopFileViewerPanel
           path={descriptor?.path ?? ""}
+          previewHtml={descriptor?.previewHtml}
           cwd={descriptor?.cwd}
           line={descriptor?.line}
           column={descriptor?.column}

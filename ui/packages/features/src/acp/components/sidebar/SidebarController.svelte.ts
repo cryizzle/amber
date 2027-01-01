@@ -1,19 +1,17 @@
 import { createContext } from "svelte";
-import { SvelteMap } from "svelte/reactivity";
 import { DEFAULT_AGENT_SERVER } from "../../agentServers";
 import { getACPAgentRegistryRepo } from "../../features/AgentRegistryRepository.svelte";
 import { getACPConversationRepo } from "../../features/ConversationRepository.svelte";
 import { supportsSessionDelete } from "../../features/HistoryRepository.svelte";
 import type { ACPSession } from "../../features/Session.svelte";
 import { getACPSessionRepo } from "../../features/SessionRepository.svelte";
-import type { GitHubWorktreeStatus } from "../../github/githubStatus";
 import { currentACPHostState, isSplitACPHost } from "../../hostAdapter";
 import { rpc } from "../../hostRpc";
-import { agentServerIconUrl } from "../../localAgentIcon";
 import { isACPChatConversation, type ACPConversationSummary } from "../../navTypes";
 import { matchesViewport, presentSidebarViewport } from "../../owned/viewportPreview";
 import type { ACPResolvedSessionInfo } from "../../sessionInfo";
 import {
+  agentIconUrl,
   agentName,
   agentPickerIconProps,
   agentPickerIconUrl,
@@ -73,7 +71,7 @@ export interface SidebarProjectPreviewTarget extends ConversationPreviewAnchorTa
 export type SidebarPreviewTarget = SidebarConversationPreviewTarget | SidebarProjectPreviewTarget;
 
 export type SidebarRenameTarget =
-  | { kind: "branch"; path: string; hostId?: string; branch: string }
+  | { kind: "branch"; path: string; hostId?: string; branch: string; selectionStart: number }
   | { kind: "project"; path: string; hostId?: string }
   | { kind: "conversation"; id: string; hostId?: string };
 
@@ -100,20 +98,6 @@ interface AcpSidebarControllerOptions {
 }
 
 export class AcpSidebarController {
-  readonly branchChanges = new SvelteMap<
-    string,
-    {
-      name: string;
-      path: string;
-      hostId?: string;
-      confirmedAgainst?: GitHubWorktreeStatus;
-    }
-  >();
-
-  branchChange(path: string, hostId?: string) {
-    return this.branchChanges.get(JSON.stringify([hostId, path]));
-  }
-
   private registry = getACPAgentRegistryRepo();
   private conversations = getACPConversationRepo();
   private repo = getACPSessionRepo();
@@ -229,7 +213,11 @@ export class AcpSidebarController {
   }
 
   getAgentName(agentServer: string): string {
-    return agentName(this.registry, agentServer);
+    return agentName(
+      this.registry,
+      agentServer,
+      currentACPHostState().userSettings.acpAgentServers,
+    );
   }
 
   // Brand tint for an agent's roundel in the row hover preview, reusing the
@@ -250,7 +238,7 @@ export class AcpSidebarController {
   }
 
   getAgentIconUrl(agentServer: string): string | undefined {
-    return agentServerIconUrl(agentServer, this.registry.getAgent(agentServer));
+    return agentIconUrl(this.registry, agentServer);
   }
 
   getLiveStatus(sessionId: string, agentServer: string): SidebarLiveStatus {

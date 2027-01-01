@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { getPaneContext } from "./PaneProvider.svelte";
   import type { ContentBlock } from "@agentclientprotocol/sdk";
   import { InfoMessageType } from "@camber/rpc";
   import Icon from "@camber/components/icon";
@@ -20,6 +21,7 @@
   import { getACPConversationRepo } from "../../features/ConversationRepository.svelte";
   import { getACPAgentRegistryRepo } from "../../features/AgentRegistryRepository.svelte";
   import { resolveSessionCwd } from "../../hostAdapter";
+  import { nativeProvider } from "../../nativeProviders";
   import { DEFAULT_AGENT_SERVER } from "../../agentServers";
   import { enableClaudeSessionFeatures } from "../../claudePromptSuggestions";
   import { agentName as getAgentName, isClaudeAgent } from "./menus/config/agentConfig";
@@ -80,6 +82,9 @@
   const voiceInputStore = getVoiceInputStore(host);
   const installedSkills = getInstalledSkills(api);
 
+  const pane = getPaneContext();
+  const shortcutsActive = $derived(pane.shortcutsActive);
+
   interface Props extends ComponentProps<typeof Prompt.Root> {
     previewingSubmission?: boolean;
     onRouteFirstSubmit?: (submission: FirstPromptSubmission) => Promise<void | false>;
@@ -98,7 +103,6 @@
     promptMenus?: Snippet;
     footerLeading?: Snippet;
     desktopFilePromptChipTarget?: boolean;
-    shortcutsActive?: boolean;
     showConfigControls?: boolean;
     /** Focus the editor once it mounts (e.g. a freshly opened conversation). */
     autofocus?: boolean;
@@ -122,7 +126,6 @@
     promptMenus,
     footerLeading,
     desktopFilePromptChipTarget = true,
-    shortcutsActive = true,
     showConfigControls = true,
     autofocus = false,
     ...rest
@@ -150,7 +153,9 @@
   const currentAgentServer = $derived(
     chatSession.sessionAgentServer ?? chatSession.activeAgentServer ?? DEFAULT_AGENT_SERVER,
   );
-  const currentAgentName = $derived(getAgentName(registry, currentAgentServer));
+  const currentAgentName = $derived(
+    getAgentName(registry, currentAgentServer, $appState.userSettings.acpAgentServers),
+  );
   let routing = $state(false);
   let routeError = $state<{ key: typeof draftKey; message: string }>();
   const resolvedDisabled = $derived(disabled || routing);
@@ -195,6 +200,7 @@
   const MAX_CONFIG_HIDDEN = 1;
   const CLUSTER_MIN_GAP = 12;
   const DRAFT_SIDEBAR_PREVIEW_DEBOUNCE_MS = 1000;
+  let submittedDraftId: string | null = null;
   let draftSidebarPreviewTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingDraftSidebarPreview:
     | {
@@ -257,14 +263,14 @@
     const content = promptContent(value);
     if (!value.trim()) value = mediaSummary;
     clearDraftSidebarPreview();
-    const conversationId = chatSession.pendingConversationId ?? chatSession.conversationId;
+    submittedDraftId = chatSession.pendingConversationId;
+    const conversationId = submittedDraftId ?? chatSession.conversationId;
     if (conversationId) {
-      // Chats use the latest submitted user message as their sidebar label.
-      // Apply it synchronously so a quick paste-and-send cannot skip the update.
-      if (chatSession.isChat) {
+      // Projects preview the first prompt, Chats the latest. A quick paste-and-send
+      // can beat the debounced preview, so use the final text on submission.
+      if (submittedDraftId || chatSession.isChat) {
         conversations.setDraftTitle(conversationId, value);
       }
-      // The editor clears after submit starts, when isSending suppresses draft updates.
       conversations.setDraftPromptPresence(conversationId, false);
     }
     contextRepo.reset();
@@ -694,15 +700,15 @@
       // it can be left and returned to (no send required).
       chatSession.ensureDraftPersisted();
     }
-    // Mirror the composed text as the draft's sidebar title (front-end only),
-    // reverting to "New conversation" when the draft is emptied. Skip while a
-    // send is in flight so a just-sent conversation isn't reset before the agent
-    // retitles it.
+    // The editor clears synchronously, before the queued send sets isSending.
+    // Only a user edit should schedule a new preview for the submitted draft.
     const draftConversationId = chatSession.pendingConversationId;
-    if (draftConversationId && !chatSession.isSending) {
-      scheduleDraftSidebarPreview(draftConversationId, value, { updateTitle: true });
-    } else if (chatSession.conversationId && !chatSession.isSending) {
-      scheduleDraftSidebarPreview(chatSession.conversationId, value, { updateTitle: false });
+    const submitClear =
+      !value && submittedDraftId !== null && submittedDraftId === draftConversationId;
+    submittedDraftId = null;
+    const conversationId = draftConversationId ?? chatSession.conversationId;
+    if (conversationId && !submitClear && !chatSession.isSending) {
+      scheduleDraftSidebarPreview(conversationId, value, { updateTitle: !!draftConversationId });
     }
     if (!draftKey) return;
     if (value) {
@@ -893,7 +899,7 @@
             </div>
           {/if}
           <div class="ml-1 flex shrink-0 items-center gap-1">
-            {#if !remoteAgent && (currentAgentServer === "claude-acp" || currentAgentServer === "codex-acp")}
+            {#if !remoteAgent && nativeProvider(currentAgentServer)}
               {#key currentAgentServer}
                 <QuotaUsageButton
                   agentServer={currentAgentServer}
@@ -902,7 +908,7 @@
                 />
               {/key}
             {/if}
-            <SpeechButton disabled={resolvedDisabled} {shortcutsActive} />
+            <SpeechButton disabled={resolvedDisabled} />
             {#if isTurnActive}
               {#if chatSession.canEnqueuePrompt && hasPromptContent}
                 <ActivePromptSubmit

@@ -14,9 +14,8 @@
   import { appState } from "../hostAdapter";
   import { camberRemoteAccessStatus } from "@camber/helperapi";
   import { rpc } from "../hostRpc";
-  import { getHostScope, type HostScope } from "../hostScope";
-  import { desktopHostEvents } from "./chat/desktopHostEvents";
-  import { DESKTOP_GIT_CHANGED_EVENT } from "../features/DesktopGitChangesState.svelte";
+  import { getHostScope } from "../hostScope";
+  import { getWorkspaceActions, setWorkspaceActions } from "./hosts/workspaceActions.svelte";
   import {
     activeBinding,
     defaultChord,
@@ -174,7 +173,11 @@
       openConversation: (workspace: HostedWorkspace, conversationId: string) => Promise<void>;
     };
     onWorkspaceCreation?: (creation: WorkspaceCreation) => void;
-    onSelectWorkspace?: (hostId: string, path: string, conversationIds: string[]) => void;
+    onSelectWorkspace?: (
+      hostId: string,
+      path: string,
+      conversationIds: string[],
+    ) => void | Promise<void>;
     onNewChat?: (hostId: string) => string | null | void | Promise<string | null | void>;
     onShowSettings: () => void;
     onShowShortcuts?: () => void;
@@ -193,6 +196,10 @@
     activeConversationId?: string | null;
     activeSession?: ACPSession | null;
     newTabAvailability?: DesktopNewTabAvailability;
+    onCloseConversationForRemoval?: (
+      hostId: string,
+      id: string,
+    ) => ConversationRollback | undefined;
     onActiveConversationIdChange?: (id: string | null) => string | null | void;
   }
 
@@ -253,6 +260,7 @@
     activeConversationId = null,
     activeSession = null,
     newTabAvailability,
+    onCloseConversationForRemoval,
     onActiveConversationIdChange,
   }: Props = $props();
 
@@ -262,6 +270,8 @@
   const projects = getACPProjectRepo();
   const localHost = getHostScope();
   const github = getACPGithubRepo();
+  const { branchChange, changeBranch, renameBranch } =
+    getWorkspaceActions() ?? setWorkspaceActions(() => federation?.model);
   const worktrees = getACPWorktreeRepo();
   const abortControllers = new Map<string, AbortController>();
   const sidebar = setAcpSidebarController({
@@ -416,12 +426,13 @@
   let rowExitAnimating = $derived(rowExitAnimation.animating);
   const conversationArchiveCountdown = new UndoCountdown(() => {});
   const worktreeRemovalCountdown = new UndoCountdown(() => {});
-  interface SelectionRollback {
-    conversationId: string;
-    replacementConversationId: string | null;
+  type SelectionRollback = {
+    replacementConversationId: string | null | Promise<string | null>;
+    replacementWorkspaceKey?: string;
     remote?: HostedWorkspace;
-  }
-  const conversationSelectionRollbacks = new Map<string, SelectionRollback>();
+  } & ({ conversationId: string } | { workspacePath: string });
+  type ConversationRollback = Promise<() => void>;
+  const conversationSelectionRollbacks = new Map<string, ConversationRollback>();
   const worktreeSelectionRollbacks = new Map<string, SelectionRollback>();
   const SESSION_VISIBLE_LIMIT = 5;
   let canOpenWorkspace = $derived(Boolean($appState.environment.capabilities.openWorkspace));
@@ -543,11 +554,11 @@
       )
       .sort(sortConversationSummaries)
       .map((s) => s.id);
-    onSelectWorkspace?.("local", path, ids);
+    return onSelectWorkspace?.("local", path, ids);
   }
 
   function openRemoteWorkspace({ host, project, conversations }: HostedWorkspace) {
-    onSelectWorkspace?.(
+    return onSelectWorkspace?.(
       host.id,
       project.path,
       conversations
@@ -555,6 +566,14 @@
         .sort(sortConversationSummaries)
         .map((s) => s.id),
     );
+  }
+
+  function canSelectWorkspace({ project, remote }: SidebarWorkspace) {
+    return !workspaceBlocked(project) && (!remote || remote.host.online);
+  }
+
+  function selectWorkspace({ project, remote }: SidebarWorkspace) {
+    return remote ? openRemoteWorkspace(remote) : openLocalWorkspace(project.path);
   }
 
   const remoteChatGroups = $derived(
@@ -685,20 +704,17 @@
         activeSession?.conversationId === session.id ? activeSession.isChat : undefined,
     );
   });
-  // GitHub status polling: a stable key over the visible project/worktree paths
-  // so we only re-fetch when the set of paths changes (not on every busy/order
-  // mutation of navProjects). github.start() additionally polls on an interval
-  // and on window focus; see AcpGithubRepository.
+  // A reserved path doesn't exist yet. Polling it would cache a non-repo
+  // result until the next focus or timer tick. Setup starts after checkout.
   let githubPathsKey = $derived(
     navProjects
+      .filter((project) => project.busy !== "creating")
       .map((project) => project.path)
       .sort()
       .join("\n"),
   );
   $effect(() => {
-    const key = githubPathsKey;
-    if (!key) return;
-    void github.refresh(key.split("\n"));
+    if (githubPathsKey) void github.refresh();
   });
 
   let activeWorkspaceLabel = $derived.by(() => {
@@ -842,13 +858,10 @@
     }
 
     function appendWorkspaces(rows: SidebarWorkspace[]) {
-      for (const { key, project, remote } of rows) {
+      for (const row of rows) {
         if (ordered.length >= CONVERSATION_SHORTCUT_LIMIT) break;
-        if (workspaceBlocked(project) || (remote && !remote.host.online)) continue;
-        ordered.push({
-          key,
-          open: () => (remote ? openRemoteWorkspace(remote) : openLocalWorkspace(project.path)),
-        });
+        if (canSelectWorkspace(row))
+          ordered.push({ key: row.key, open: () => selectWorkspace(row) });
       }
     }
 
@@ -857,15 +870,9 @@
       if (section === "chats") {
         if (chatsSectionContentVisible) appendChats();
       } else if (projectsSectionContentVisible) {
-        for (const { roots, group, remoteRoot } of projectRows) {
+        for (const rows of workspaceLists()) {
+          appendWorkspaces(rows);
           if (ordered.length >= CONVERSATION_SHORTCUT_LIMIT) break;
-          if (remoteRoot && !remoteVisible(remoteRoot)) continue;
-          const remotes = group ? visibleRemoteWorkspacesFor(group) : [];
-          for (const project of remoteRoot ? [remoteRoot.project] : roots) {
-            if (!remoteRoot && !shouldShowProjectContent(project)) continue;
-            appendWorkspaces(workspacesFor(project, roots.length > 1 ? [] : remotes, remoteRoot));
-          }
-          if (roots.length > 1) appendWorkspaces(workspacesFor(undefined, remotes));
         }
       }
     }
@@ -1168,30 +1175,6 @@
     return sidebar.shouldInterruptSelectedSession(sessionId, agentServer);
   }
 
-  function nextSessionInGroup(
-    workspacePath: string,
-    conversationId: string,
-  ): ACPConversationSummary | undefined {
-    const currentSession = navSessions.find((session) => session.id === conversationId);
-    const candidateSessions =
-      currentSession && isACPChatConversation(currentSession)
-        ? navSessions.filter(
-            (session) =>
-              (session.id === conversationId || !exitingConversationIds.has(session.id)) &&
-              isACPChatConversation(session) &&
-              sessionMatchesSearch(session),
-          )
-        : navSessions.filter(
-            (session) =>
-              (session.id === conversationId || !exitingConversationIds.has(session.id)) &&
-              session.cwd === workspacePath &&
-              sessionMatchesSearch(session),
-          );
-    const archivedIndex = candidateSessions.findIndex((session) => session.id === conversationId);
-    const remainingSessions = candidateSessions.filter((session) => session.id !== conversationId);
-    return remainingSessions[archivedIndex] ?? remainingSessions[archivedIndex - 1];
-  }
-
   async function handleRemoveProject(path: string) {
     await removeProjectFromApp({ projects, worktrees, conversations }, path);
   }
@@ -1256,12 +1239,19 @@
 
   async function restoreSelectionIfUnchanged(rollback: SelectionRollback | undefined) {
     if (!rollback) return;
-    // Let the replacement draft propagate back through the parent before
-    // deciding whether the user has navigated somewhere else in the meantime.
-    await tick();
-    if (federation?.activeRemote || activeConversationId !== rollback.replacementConversationId)
-      return;
-    if (rollback.remote) {
+    // A workspace switch waits for the selected tab. A fresh draft only needs a render.
+    let replacementId = rollback.replacementConversationId;
+    if (replacementId instanceof Promise) replacementId = await replacementId;
+    else await tick();
+    const active = federation?.activeRemote;
+    if (rollback.replacementWorkspaceKey) {
+      if (activeWorkspaceKey !== rollback.replacementWorkspaceKey) return;
+    } else if (active) return;
+    if ((active?.conversationId ?? activeConversationId) !== replacementId) return;
+    if ("workspacePath" in rollback) {
+      if (rollback.remote) openRemoteWorkspace(rollback.remote);
+      else openLocalWorkspace(rollback.workspacePath);
+    } else if (rollback.remote) {
       if (currentView !== "chat") return;
       const workspace = rollback.remote;
       await runRemoteAction(async () => {
@@ -1329,8 +1319,32 @@
     }
   }
 
+  function adjacentWorkspace(key: string) {
+    // A slash command can delete a workspace even when its project is collapsed.
+    for (const rows of workspaceLists({ includeCollapsed: true })) {
+      const index = rows.findIndex((row) => row.key === key);
+      if (index < 0) continue;
+      return (
+        rows.slice(0, index).findLast(canSelectWorkspace) ??
+        rows.slice(index + 1).find(canSelectWorkspace)
+      );
+    }
+  }
+
+  async function selectReplacementWorkspace(neighbor: SidebarWorkspace) {
+    const opening = selectWorkspace(neighbor);
+    // Remember the first selected tab, even if its conversation is still loading.
+    await tick();
+    if (activeWorkspaceKey !== neighbor.key) await opening;
+    return federation?.activeRemote?.conversationId ?? activeConversationId;
+  }
+
   function handleRemoveWorktree(path: string, remote?: HostedWorkspace) {
     const key = remote?.key ?? path;
+    // Resolve the neighbor before the optimistic removal changes the saved row positions.
+    const workspaceKey = remote?.key ?? JSON.stringify([LOCAL_WORKSPACE_HOST, path]);
+    const selected = activeWorkspaceKey === workspaceKey;
+    const neighbor = selected && onSelectWorkspace ? adjacentWorkspace(workspaceKey) : undefined;
     if (remote) {
       if (
         !remote.host.online ||
@@ -1357,9 +1371,15 @@
       shouldInterruptSelectedSession(localSession.sessionId, getSessionAgentServer(localSession))
         ? activeSession
         : null;
-    if (activeWorktreeSession) {
-      // Deselecting uses the stable root-project default, so the replacement
-      // draft cannot be created inside the worktree that is pending deletion.
+    if (neighbor) {
+      const conversationId = remote ? active?.conversationId : activeConversationId;
+      worktreeSelectionRollbacks.set(key, {
+        ...(conversationId ? { conversationId } : { workspacePath: path }),
+        replacementWorkspaceKey: neighbor.key,
+        replacementConversationId: selectReplacementWorkspace(neighbor),
+        remote,
+      });
+    } else if (activeWorktreeSession && (!activeWorkspaceKey || selected)) {
       const replacementConversationId = onActiveConversationIdChange?.(null);
       if (replacementConversationId !== undefined) {
         worktreeSelectionRollbacks.set(key, {
@@ -1646,9 +1666,19 @@
     const status = remote
       ? federation?.model.statusFor(remote.host.id, project.path)
       : github.worktreeStatusFor(project.path);
-    return (
-      sidebar.branchChange(project.path, remote?.host.id)?.name ?? workspaceTitle(project, status)
-    );
+    return branchChange(project.path, remote?.host.id)?.name ?? workspaceTitle(project, status);
+  }
+
+  function* workspaceLists({ includeCollapsed = false } = {}) {
+    for (const { roots, group, remoteRoot } of projectRows) {
+      if (!includeCollapsed && remoteRoot && !remoteVisible(remoteRoot)) continue;
+      const remotes = group ? visibleRemoteWorkspacesFor(group) : [];
+      for (const project of remoteRoot ? [remoteRoot.project] : roots) {
+        if (!includeCollapsed && !remoteRoot && !shouldShowProjectContent(project)) continue;
+        yield workspacesFor(project, roots.length > 1 ? [] : remotes, remoteRoot);
+      }
+      if (roots.length > 1) yield workspacesFor(undefined, remotes);
+    }
   }
 
   function workspacesFor(
@@ -1738,7 +1768,7 @@
     agentServer: string,
     conversationId: string,
     sessionToCancel: ACPSession | null = null,
-    selectionRollback?: SelectionRollback,
+    selectionRollback?: ConversationRollback,
   ): Promise<Set<string> | undefined> {
     conversationArchiveCountdown.cancel(conversationId);
     sidebarToasts.dismiss(conversationArchiveToastId(conversationId));
@@ -1757,7 +1787,7 @@
         }),
         InfoMessageType.error,
       );
-      await restoreSelectionIfUnchanged(selectionRollback);
+      (await selectionRollback)?.();
       return undefined;
     } finally {
       conversationSelectionRollbacks.delete(conversationId);
@@ -1765,13 +1795,8 @@
     }
   }
 
-  function switchToFreshDraftIfSelected(
-    session: ACPConversationSummary,
-  ): SelectionRollback | undefined {
-    if (!isConversationSelected(session)) return;
-    const replacementConversationId = onActiveConversationIdChange?.(null);
-    if (replacementConversationId === undefined) return;
-    return { conversationId: session.id, replacementConversationId };
+  function closeConversationForRemoval(session: ACPConversationSummary) {
+    return onCloseConversationForRemoval?.(LOCAL_WORKSPACE_HOST, session.id);
   }
 
   // Sub-agents archived together with their parent, kept until the archive
@@ -1803,7 +1828,7 @@
           agentServer,
           child.id,
           sessionToCancel,
-          switchToFreshDraftIfSelected(child),
+          closeConversationForRemoval(child),
         );
       }),
     );
@@ -1816,7 +1841,7 @@
     session: ACPConversationSummary,
     agentServer: string,
     sessionToCancel: ACPSession | null,
-    selectionRollback: SelectionRollback | undefined,
+    selectionRollback: ConversationRollback | undefined,
     cascaded: ACPConversationSummary[],
   ) {
     const archived = await performArchiveSession(
@@ -1838,7 +1863,7 @@
       const remaining = [...cascaded, ...spawned].filter((child) => {
         if (!archived.has(child.id)) return true;
         setConversationExiting(child.id, false);
-        switchToFreshDraftIfSelected(child);
+        closeConversationForRemoval(child);
         return false;
       });
       await archiveCascadedDescendants(remaining);
@@ -1857,7 +1882,7 @@
     // Before the parent starts exiting: an exiting parent no longer hosts nested rows.
     const cascaded = beginCascade(session);
     setConversationExiting(session.id, true);
-    const selectionRollback = switchToFreshDraftIfSelected(session);
+    const selectionRollback = closeConversationForRemoval(session);
     if (selectionRollback) {
       conversationSelectionRollbacks.set(session.id, selectionRollback);
     }
@@ -1890,7 +1915,7 @@
       : null;
     const cascaded = beginCascade(session);
     cascadedArchives.delete(session.id);
-    const selectionRollback = switchToFreshDraftIfSelected(session);
+    const selectionRollback = closeConversationForRemoval(session);
     void archiveWithDescendants(session, agentServer, sessionToCancel, selectionRollback, cascaded);
   }
 
@@ -1904,37 +1929,42 @@
     cascadedArchives.delete(conversationId);
     const selectionRollback = conversationSelectionRollbacks.get(conversationId);
     conversationSelectionRollbacks.delete(conversationId);
-    void restoreSelectionIfUnchanged(selectionRollback);
+    void selectionRollback?.then((restore) => restore());
   }
 
-  async function handleDeleteSession(session: ACPConversationSummary, event?: Event) {
-    event?.preventDefault();
-    event?.stopPropagation();
+  async function deleteConversation(
+    repo: typeof conversations,
+    session: ACPConversationSummary,
+    hostId: string,
+    agentServer: string,
+  ) {
+    // Delete emits a session-close event synchronously. Finish switching tabs
+    // first so that event cannot clear the selection and seed a root draft.
+    const restore = await onCloseConversationForRemoval?.(hostId, session.id);
+    try {
+      const previous = repo.deleteState;
+      await repo.deleteConversation(session.id, session.sessionId, agentServer);
+      if (repo.deleteState !== previous && repo.deleteState.status === "failure")
+        throw repo.deleteState.error;
+    } catch (error) {
+      restore?.();
+      throw error;
+    }
+  }
+
+  async function handleDeleteSession(session: ACPConversationSummary) {
     const agentServer = getSessionAgentServer(session);
-    const selectedByKey = activeConversationId === session.id;
-    const shouldInterrupt = shouldInterruptSelectedSession(session.sessionId, agentServer);
-    const shouldSelectReplacement =
-      Boolean(selectedByKey) ||
-      sidebar.isSelectedSession(session.sessionId, session.id, agentServer) ||
-      shouldInterrupt;
-    const replacementSession = shouldSelectReplacement
-      ? nextSessionInGroup(session.cwd, session.id)
-      : undefined;
-    // Marked exiting so the row plays the same slide-out as an archive; the
-    // finally re-reveals it if the delete failed.
     setConversationExiting(session.id, true);
     try {
-      if (shouldInterrupt) {
+      if (shouldInterruptSelectedSession(session.sessionId, agentServer)) {
         await sidebar.cancelActiveSession();
       }
-      await conversations.deleteConversation(session.id, session.sessionId, agentServer);
-      if (!shouldSelectReplacement) return;
-
-      if (replacementSession) {
-        await sidebar.openSession(replacementSession, replacementSession.cwd);
-        return;
-      }
-      onActiveConversationIdChange?.(null);
+      await deleteConversation(conversations, session, LOCAL_WORKSPACE_HOST, agentServer);
+    } catch (error) {
+      rpc.showInfoMessage(
+        formatError(error, { prefix: "Failed to delete conversation" }),
+        InfoMessageType.error,
+      );
     } finally {
       setConversationExiting(session.id, false);
     }
@@ -2351,82 +2381,26 @@
     }
   }
 
-  // Keep the confirmed name until the status poll catches up, including on
-  // remote hosts where the catalog and Git status arrive separately.
-  $effect(() => {
-    for (const [key, change] of sidebar.branchChanges) {
-      if (!("confirmedAgainst" in change)) continue;
-      const status = change.hostId
-        ? federation?.model.statusFor(change.hostId, change.path)
-        : github.worktreeStatusFor(change.path);
-      if (status && status !== change.confirmedAgainst) sidebar.branchChanges.delete(key);
-    }
-  });
-
-  async function changeBranch(
+  function beginBranchRename(
     path: string,
-    name: string | undefined,
-    remote: HostedWorkspace | undefined,
-    change: (host: HostScope) => Promise<void | { branch: string }>,
+    branch: string,
+    prefix?: string,
+    remote?: HostedWorkspace,
   ) {
-    const hostId = remote?.host.id;
-    const key = JSON.stringify([hostId, path]);
-    const pending = name ? { path, hostId, name } : undefined;
-    if (pending) sidebar.branchChanges.set(key, pending);
-
-    function rollback() {
-      if (pending && sidebar.branchChanges.get(key) === pending) sidebar.branchChanges.delete(key);
-    }
-
-    async function apply(host: HostScope) {
-      try {
-        const result = await change(host);
-        const branch = result?.branch ?? name;
-        if (branch) {
-          const confirmedAgainst = hostId
-            ? federation?.model.statusFor(hostId, path)
-            : github.worktreeStatusFor(path);
-          sidebar.branchChanges.set(key, { path, hostId, name: branch, confirmedAgainst });
-        }
-        desktopHostEvents(host).dispatchEvent(new CustomEvent(DESKTOP_GIT_CHANGED_EVENT));
-      } catch (error) {
-        rollback();
-        throw error;
-      }
-    }
-    if (remote) {
-      // The connection can fail before apply is called.
-      return mutateRemote(remote.host, (core) => apply(core.host)).finally(rollback);
-    }
-    try {
-      await apply(localHost);
-    } catch (error) {
-      rpc.showInfoMessage(
-        formatError(error, { prefix: "Failed to change branch" }),
-        InfoMessageType.error,
-      );
-    } finally {
-      await github.refresh(undefined, { force: true });
-    }
-  }
-
-  function beginBranchRename(path: string, branch: string, remote?: HostedWorkspace) {
     sidebar.closeConversationPreview();
-    sidebar.beginRename({ kind: "branch", path, branch, hostId: remote?.host.id }, (newBranch) =>
-      changeBranch(path, newBranch, remote, (host) =>
-        host.api.camberGitRenameBranch({ path, branch, newBranch }),
-      ),
+    const selectionStart = prefix && branch.startsWith(prefix) ? prefix.length : 0;
+    sidebar.beginRename(
+      { kind: "branch", path, branch, selectionStart, hostId: remote?.host.id },
+      (newBranch) => renameBranch(path, branch, newBranch, remote?.host.id),
     );
   }
 
   async function branchMenuItems(
     path: string,
+    prefix?: string,
     remote?: HostedWorkspace,
   ): Promise<ContextMenuItem[]> {
     const items: ContextMenuItem[] = [];
-    const prefix = (
-      await localHost.api.camberAcpNavGetWorktreeBranchPrefix().catch(() => undefined)
-    )?.prefix;
     let suggestedBranch: string | undefined;
     try {
       const result = remote
@@ -2441,7 +2415,7 @@
           icon: "git-branch",
           disabled: inUse,
           callback: () =>
-            changeBranch(path, name, remote, (host) =>
+            changeBranch(path, name, remote?.host.id, (host) =>
               host.api.camberGitSwitchBranch({ path, branch: name }),
             ),
         });
@@ -2460,7 +2434,7 @@
       name: "New Branch…",
       icon: "new",
       callback: () =>
-        changeBranch(path, suggestedBranch, remote, async (host) => {
+        changeBranch(path, suggestedBranch, remote?.host.id, async (host) => {
           if (suggestedBranch)
             return host.api.camberGitSwitchBranch({ path, createBranch: suggestedBranch });
           // Older helpers generate the name during checkout.
@@ -2485,13 +2459,19 @@
     const status = remote
       ? model?.statusFor(remote.host.id, worktree.path)
       : github.worktreeStatusFor(worktree.path);
-    const change = sidebar.branchChange(worktree.path, remote?.host.id);
+    const change = branchChange(worktree.path, remote?.host.id);
     const pending = change && !("confirmedAgainst" in change);
     const currentBranch = change?.name ?? status?.branch ?? worktree.branch;
     const blocked = offline || workspaceBlocked(worktree);
     const canDelete = !offline && worktree.isWorktree && canDeleteWorktree(worktree);
-    const canSwitch = !pending && !blocked && !worktree.busy && status?.isRepo !== false;
-    const branches = canSwitch ? await branchMenuItems(worktree.path, remote) : [];
+    const canChangeBranch = !pending && !blocked && !worktree.busy;
+    const canSwitch = canChangeBranch && status?.isRepo !== false;
+    const canRename = canChangeBranch && !!currentBranch;
+    const prefix =
+      canSwitch || canRename
+        ? (await localHost.api.camberAcpNavGetWorktreeBranchPrefix().catch(() => undefined))?.prefix
+        : undefined;
+    const branches = canSwitch ? await branchMenuItems(worktree.path, prefix, remote) : [];
     if (request !== menuRequest) return;
     const actions: SidebarMenuItem[] = [
       {
@@ -2557,9 +2537,9 @@
       {
         name: sidebarInlineRenameLabel("Branch"),
         icon: "pencil",
-        disabled: !!pending || blocked || !!worktree.busy || !currentBranch,
+        disabled: !canRename,
         callback: () => {
-          if (currentBranch) beginBranchRename(worktree.path, currentBranch, remote);
+          if (currentBranch) beginBranchRename(worktree.path, currentBranch, prefix, remote);
         },
       },
       { kind: "submenu", name: "Switch Branch", disabled: !canSwitch, items: branches },
@@ -2616,13 +2596,19 @@
     const keys = [key, ...children.map((child) => remoteConversationKey(host.id, child.id))];
     for (const id of keys) exitingRemote.add(id);
     const toastId = conversationArchiveToastId(key);
-    function cancel() {
+    const rollback = onCloseConversationForRemoval?.(host.id, session.id);
+    function finish() {
       conversationArchiveCountdown.cancel(key);
       sidebarToasts.dismiss(toastId);
       for (const id of keys) exitingRemote.delete(id);
     }
+    function cancel() {
+      finish();
+      void rollback?.then((restore) => restore());
+    }
     function archive() {
       sidebarToasts.dismiss(toastId);
+      let archived = false;
       void mutateRemote(host, async (core) => {
         const ids = await core.acpConversationRepo.archiveSession(
           session.workspacePath || session.cwd,
@@ -2630,8 +2616,12 @@
           session.agentServer,
           session.id,
         );
-        leaveRemoteIfSelected(host, ids);
-      }).finally(cancel);
+        archived = true;
+        if (!rollback) leaveRemoteIfSelected(host, ids);
+      }).finally(() => {
+        if (archived) finish();
+        else cancel();
+      });
     }
     if (immediate) return archive();
     sidebarToasts.addProgressToast(
@@ -3515,9 +3505,7 @@
       const { host, session } = target;
       if (host) {
         await mutateRemote(host, async ({ acpConversationRepo: repo }) => {
-          await repo.deleteConversation(session.id, session.sessionId, session.agentServer);
-          if (repo.deleteState.status === "failure") throw repo.deleteState.error;
-          leaveRemoteIfSelected(host, [session.id]);
+          await deleteConversation(repo, session, host.id, session.agentServer);
         });
       } else await handleDeleteSession(session);
       deleteConversationTarget = null;

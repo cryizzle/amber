@@ -50,6 +50,7 @@ export {
 export {
   DESKTOP_CONFIRM_WINDOW_CLOSE_EVENT,
   type DesktopConfirmWindowCloseDetail,
+  type DesktopEditorLineWrap,
   type DesktopFileViewerPanelProps,
 } from "./components/chat/desktopFileViewerPanel";
 export {
@@ -100,6 +101,7 @@ export {
 } from "./components/chat/gitGutterDecorations";
 export { agentIconUrl, agentName, isClaudeAgent } from "./components/chat/menus/config/agentConfig";
 export { resolveNativeMenuTheme } from "./components/chat/nativeMenuTheme";
+export { default as PaneProvider } from "./components/chat/PaneProvider.svelte";
 export { default as AcpSidebarChrome } from "./components/chat/SidebarChrome.svelte";
 export { default as AcpConnectorsView } from "./components/ConnectorsView.svelte";
 export { default as DesktopSettingsView } from "./components/DesktopSettingsView.svelte";
@@ -129,6 +131,7 @@ export type {
   RemoteWorkspacesApi,
   SshHostSuggestion,
 } from "./components/hosts/remoteHosts";
+export { setWorkspaceActions } from "./components/hosts/workspaceActions.svelte";
 export { WorkspaceCreation } from "./components/hosts/WorkspaceCreation.svelte";
 export type { WorkspaceProgressEvent } from "./components/hosts/workspaceProgress";
 export { default as IDESideBar } from "./components/IDESideBar.svelte";

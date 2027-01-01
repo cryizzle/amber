@@ -5,6 +5,7 @@ import {
   fileTreeSpecToGenericSpec,
   resolveNativeMenuTheme,
   type DesktopContextMenuRequest,
+  type DesktopEditorLineWrap,
   type DesktopQuotaPopoverContent,
   type DesktopQuotaPopoverRequest,
   type DesktopSystemContextMenuRequest,
@@ -114,6 +115,7 @@ export interface DesktopSettings {
   codeFontFamily: string;
   codeFontFamilies: string[];
   codeFontSize: number;
+  editorLineWrap: DesktopEditorLineWrap;
   editorCursorBlink: boolean;
   useNeovim?: boolean;
   terminalFontFamily: string;
@@ -126,6 +128,7 @@ export interface DesktopSettings {
   windowVibrancy: boolean;
   appIconVariant: AppIconVariant;
   updateChannel: DesktopUpdateChannel;
+  nativeProvidersEnabled?: boolean;
   fileOpenerId: string;
   fileOpeners: DesktopFileOpener[];
   desktopOpeners: DesktopFileOpener[];
@@ -395,8 +398,12 @@ export class DesktopHost {
     return { path: file.path, content: file.contents };
   }
 
-  async getImageFileData(path: string): Promise<ImageFileData | undefined> {
-    return await invokeGetImageFileData(path);
+  async getImageFileData(
+    path: string,
+    _root?: string,
+    inlinePreview?: boolean,
+  ): Promise<ImageFileData | undefined> {
+    return await invokeGetImageFileData(path, inlinePreview);
   }
 
   async getPromptContext(): Promise<unknown[]> {
@@ -604,8 +611,9 @@ export class DesktopHost {
   async setDesktopCodePreferences(
     codeFontFamily: string,
     codeFontSize: number,
+    editorLineWrap: DesktopEditorLineWrap,
   ): Promise<DesktopSettings> {
-    return await setDesktopCodePreferences(codeFontFamily, codeFontSize);
+    return await setDesktopCodePreferences(codeFontFamily, codeFontSize, editorLineWrap);
   }
 
   async setDesktopUseNeovim(useNeovim: boolean): Promise<DesktopSettings> {
@@ -995,8 +1003,13 @@ export async function setDesktopChatPreferences(chatFontSize: number): Promise<D
 export async function setDesktopCodePreferences(
   codeFontFamily: string,
   codeFontSize: number,
+  editorLineWrap: DesktopEditorLineWrap,
 ): Promise<DesktopSettings> {
-  return await invoke("set_desktop_code_preferences", { codeFontFamily, codeFontSize });
+  return await invoke("set_desktop_code_preferences", {
+    codeFontFamily,
+    codeFontSize,
+    editorLineWrap,
+  });
 }
 
 export async function setDesktopTerminalPreferences(
@@ -1355,6 +1368,17 @@ export async function readVideoFile(path: string): Promise<ArrayBuffer> {
   return invoke("read_video_file", { path });
 }
 
+export async function readPdfPage(
+  path: string,
+  page: number,
+): Promise<{ data: string; pages: number }> {
+  return invoke("read_pdf_page", { path, page });
+}
+
+export async function readFilePreview(path: string): Promise<ArrayBuffer> {
+  return invoke("read_file_preview", { path });
+}
+
 async function openExternalUrl(url: string): Promise<void> {
   await invoke("open_external_url", { url });
 }
@@ -1375,8 +1399,11 @@ async function invokeOpenFile(path: string, line?: number, column?: number): Pro
   await invoke("open_file", { path, line, column });
 }
 
-async function invokeGetImageFileData(path: string): Promise<ImageFileData | undefined> {
-  return (await invoke("get_image_file_data", { path })) ?? undefined;
+async function invokeGetImageFileData(
+  path: string,
+  inlinePreview = false,
+): Promise<ImageFileData | undefined> {
+  return (await invoke("get_image_file_data", { path, inlinePreview })) ?? undefined;
 }
 
 // Reads one required string field of a camber/desktopApp/* request.
